@@ -7,6 +7,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -523,9 +524,9 @@ def test_the_microphone_waits_for_the_end_of_the_sentence():
     if not node:
         pytest.skip("needs node")
     page = (server.UI / "widget.html").read_text(encoding="utf-8")
-    words = [line for line in page.splitlines() if line.startswith(("const norm", "const STOP", "const YES", "const NO ", "const ENDING"))]
+    words = page[page.index("const norm =") : page.index("\n", page.index("const ENDING"))]
     code = page.partition("/* turn-taking */")[2].partition("/* end turn-taking */")[0]
-    script = "\n".join(words) + code + """
+    script = words + "\n" + code + """
 let now = 0, jobs = [], n = 0;
 globalThis.setTimeout = (f, ms) => { jobs.push({ at: now + ms, f, id: ++n }); return n; };
 globalThis.clearTimeout = (id) => { jobs = jobs.filter((j) => j.id !== id); };
@@ -809,7 +810,158 @@ def test_a_used_up_free_day_is_said_plainly(monkeypatch):
     assert "한도" in runner.api_error(f"HTTP {error.value.status} from x")
 
 
-def test_pinning_is_kept_for_the_next_start(app):
+def test_pinning_is_kept_for_the_next_start(app, monkeypatch):
+    app.desktop.widget = None
+    monkeypatch.setattr(app.desktop, "pin", lambda on: setattr(app.desktop, "pinned", on) or ([5, 6] if on else None))
+    call(app, "POST", "/api/window", {"action": "pin", "on": True})
+    saved = type(app.settings)(app.settings.path)
+    assert app.tasks.status()["pinned"] and saved.pinned and saved.place == [5, 6]
     call(app, "POST", "/api/window", {"action": "pin", "on": False})
-    assert not app.desktop.pinned and not app.tasks.status()["pinned"]
-    assert not type(app.settings)(app.settings.path).pinned
+    saved = type(app.settings)(app.settings.path)
+    assert not app.tasks.status()["pinned"] and not saved.pinned and saved.place is None
+
+
+def mouse_run(monkeypatch, line, kinds, mouse=(500.0, 400.0)):
+    """Where the real mouse goes for one command."""
+    posted = []
+    executor = runner.WidgetExecutor.__new__(runner.WidgetExecutor)
+    executor.backend = SimpleNamespace(post=lambda e: posted.append((e.kind, e.x, e.y)))
+    executor.live, executor.killswitch = True, SimpleNamespace(stopped=False)
+    executor.user_event_count, executor.held = None, SimpleNamespace(keys=[], button=None)
+    executor.desktop = SimpleNamespace(mouse_down=lambda: False)
+    monkeypatch.setattr(runner, "WINDOWS", True)
+    monkeypatch.setattr(runner, "cursor_position", lambda: posted[-1][1:] if posted else mouse)
+    events = [runner.OSEvent(kind, 10.0, 20.0) for kind in kinds]
+    result = SimpleNamespace(events=events, command=SimpleNamespace(verb=line), error=None)
+    asyncio.run(executor._post_events(result))
+    return executor, posted
+
+
+def test_the_users_mouse_is_put_back_after_a_click(monkeypatch):
+    executor, posted = mouse_run(monkeypatch, "click", ("mouse_move", "mouse_down", "mouse_up"))
+    assert [p[0] for p in posted] == ["mouse_move", "mouse_down", "mouse_up", "mouse_move"]
+    assert posted[-1][1:] == (500.0, 400.0) and executor.home is None
+
+
+def test_a_hover_keeps_the_mouse_until_the_task_goes_on(monkeypatch):
+    executor, posted = mouse_run(monkeypatch, "move", ("mouse_move",))
+    assert posted == [("mouse_move", 10.0, 20.0)]
+    executor.give_back()
+    executor.give_back()
+    assert posted[1:] == [("mouse_move", 500.0, 400.0)]
+
+
+def test_moving_the_mouse_does_not_interrupt_the_work():
+    from barohae.engine.act.interrupt import UserInputMonitor
+
+    seen = []
+    monitor = UserInputMonitor(SimpleNamespace(on_escape=lambda now: False), lambda kind, *_: seen.append(kind))
+    monitor.ignored = frozenset({"mouse_move"})
+    monitor.handle("mouse_move", None, False)
+    monitor.handle("mouse_down", None, False)
+    assert seen == ["mouse_down"]
+
+
+def test_gemini_does_not_ask_to_sign_in_by_itself(tmp_path, monkeypatch):
+    from barohae import cli_ai
+
+    monkeypatch.setattr(cli_ai, "data_dir", lambda: tmp_path)
+    config = cli_ai.gemini_home() / ".gemini" / "settings.json"
+    assert "oauth-personal" not in config.read_text(encoding="utf-8")
+    (config.parent / "oauth_creds.json").write_text("{}")
+    cli_ai.gemini_home()
+    assert "oauth-personal" in config.read_text(encoding="utf-8")
+
+
+def test_the_real_executor_goes_on_after_a_click(monkeypatch):
+    """The arrow and the engine's last position once had the same name, which broke every step after a click."""
+    from barohae.engine.clock import SessionClock
+
+    steps, posted = [], []
+    arrow = SimpleNamespace(step=steps.append, glide=lambda end: 0.0, click=lambda: None)
+    executor = runner.WidgetExecutor(SimpleNamespace(post=posted.append), SessionClock(), live=True)
+    executor.arrow = arrow
+    executor.desktop = SimpleNamespace(
+        mouse_down=lambda: False, focus_target=lambda: None, keep_front=lambda hwnd: False, front=lambda: (1, "")
+    )
+    monkeypatch.setattr(runner, "WINDOWS", True)
+    monkeypatch.setattr(runner, "cursor_position", lambda: (500.0, 400.0))
+    display = runner.pick_display(0) if sys.platform == "win32" else None
+    if display is None:
+        pytest.skip("needs a Windows display")
+    frame = runner.Frame(jpeg=b"", width=1000, height=600, t=0.0, display=display)
+
+    async def play():
+        for line in ("click 100 100", "press escape", "double 200 100", "scroll 100 100 0 3", "drag 10 10 50 50", 'type "a"'):
+            result = await executor.execute(parse_line(line), frame)
+            assert result.error is None, (line, result.error)
+
+    asyncio.run(play())
+    assert len(steps) == 6 and executor.pointer is not None
+    assert {e.kind for e in posted} >= {"mouse_down", "mouse_up", "key_down", "scroll", "unicode"}
+
+
+def test_words_for_the_widget_itself():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs node")
+    page = (server.UI / "widget.html").read_text(encoding="utf-8")
+    code = page[page.index("const norm =") : page.index("\n", page.index("const norm ="))] + "\n"
+    code += page[page.index("const OWN_ENDING") : page.index("const ENDING")]
+    wanted = {
+        "종료해": "quit", "종료해 줘": "quit", "음성 끄고 종료해": "quit", "이제 음성 끄고 종료하라고": "quit", "바로해 꺼 줘": "quit",
+        "스스로 종료해": "quit", "음성 꺼": "mic-off", "마이크 좀 꺼 줘": "mic-off", "조용히 해": "voice-off", "말하지 마": "voice-off",
+        "크롬 종료해 줘": None, "소리 꺼 줘": None, "컴퓨터 꺼 줘": None, "이 창 닫아 줘": None, "종료 버튼 눌러 줘": None, "유튜브 열어 줘": None,
+    }  # fmt: skip
+    script = code + f"console.log(JSON.stringify({json.dumps(list(wanted))}.map((t) => own(norm(t)) || null)))"
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert dict(zip(wanted, json.loads(done.stdout), strict=True)) == wanted
+
+
+def test_a_program_that_died_is_started_again_once():
+    from barohae.cli_ai import DIED, ask_again
+
+    class Ai:
+        def __init__(self, errors):
+            self.errors, self.asked = errors, 0
+
+        def ask(self, messages, on_text):
+            self.asked += 1
+            if self.errors:
+                raise RuntimeError(self.errors.pop(0))
+            on_text("ok")
+            return "ok"
+
+    ai = Ai([DIED + " (1)"])
+    assert ask_again(ai, [], lambda t: None) == "ok" and ai.asked == 2
+    ai = Ai(["로그인이 필요합니다."])
+    with pytest.raises(RuntimeError):
+        ask_again(ai, [], lambda t: None)
+    assert ai.asked == 1
+
+
+def test_everyday_words_for_a_browser_and_a_blank_tab():
+    for text in ("크롬 하나 열고 빈 탭 하나 열어줘", "크롬 켜서 새 탭 하나 띄워 줘", "구글 크롬 열고 빈 탭 하나 열라고"):
+        todo = instant.match(text)
+        assert todo and todo.browser == "chrome.exe", text
+    assert instant.match("크롬 열고 네이버에서 날씨 검색해줘") is None
+
+
+def test_using_another_window_does_not_throw_the_answer_away(monkeypatch):
+    seen = []
+    monkeypatch.setattr(Brain, "interrupt", lambda self, reason, *_: seen.append(reason))
+    monkeypatch.setattr(runner, "WINDOWS", True)
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain._answering, brain._answered_t, brain._turn_commands = False, 0, 0
+    under = [2]
+    brain.desktop = SimpleNamespace(pointer_on_widget=lambda: False, under_pointer=lambda: under[0])
+    brain.executor = SimpleNamespace(window=1)
+    brain.interrupt("user mouse_down")
+    brain.interrupt("user key_down")
+    assert seen == []
+    under[0] = 1
+    brain.interrupt("user mouse_down")  # in the window the task works in
+    brain._turn_commands = 1
+    brain.interrupt("user key_down")
+    assert seen == ["user mouse_down", "user key_down"]

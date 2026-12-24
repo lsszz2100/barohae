@@ -23,12 +23,13 @@ class UserInputMonitor:
         self.on_kill = on_kill
         self.last_user_input: float | None = None
         self.user_events = 0
+        self.ignored: frozenset[str] = frozenset()  # kinds that do not count as taking over
         self.error: str | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
     def handle(self, kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:
-        if tagged:
+        if tagged or kind in self.ignored:
             return
         now = time.monotonic() if now is None else now
         if kind == "key_down" and keycode == ESC_KEYCODE:

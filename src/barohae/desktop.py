@@ -42,6 +42,8 @@ if WINDOWS:
         _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
 
     _u.GetForegroundWindow.restype = w.HWND
+    _u.WindowFromPoint.restype = _u.GetAncestor.restype = w.HWND
+    _u.WindowFromPoint.argtypes, _u.GetAncestor.argtypes = [w.POINT], [w.HWND, w.UINT]
     for _name, _args in {
         "EnumWindows": [_ENUM, w.LPARAM],
         "IsWindow": [w.HWND],
@@ -150,7 +152,8 @@ class Desktop:
     def __init__(self) -> None:
         self.target = None  # the last window in front that is not the widget
         self.widget = None
-        self.pinned = True
+        self.pinned = False  # the widget stays where it is
+        self.pin_place: list[int] | None = None
         self.keeps_top = False  # only the program that owns the widget looks after its place
         self.view = "panel"
         self.sizing = threading.Lock()
@@ -164,8 +167,8 @@ class Desktop:
         before = None
         while True:
             hwnd = _u.GetForegroundWindow()
-            if hwnd != before and self.keeps_top and self.pinned and self.widget and hwnd != self.widget:
-                self.pin(True)  # another window that stays on top may have covered it
+            if hwnd != before and self.keeps_top and self.widget and hwnd != self.widget:
+                self.on_top()  # another window that stays on top may have covered it
             before = hwnd
             if hwnd and hwnd != self.target and _text(_u.GetClassNameW, hwnd) not in _SHELL:
                 if _text(_u.GetWindowTextW, hwnd) == WIDGET_TITLE:
@@ -201,6 +204,13 @@ class Desktop:
         if WINDOWS and self.target and _u.IsWindow(self.target):
             if _u.GetForegroundWindow() == self.find_widget():
                 self._focus(self.target)
+
+    def under_pointer(self):
+        """The top-level window under the user's mouse."""
+        point = w.POINT()
+        _u.GetCursorPos(ctypes.byref(point))
+        hwnd = _u.WindowFromPoint(point)
+        return _u.GetAncestor(hwnd, 2) if hwnd else None
 
     def pointer_on_widget(self) -> bool:
         """The user is clicking the widget, not the window a task works in."""
@@ -332,17 +342,20 @@ class Desktop:
         width, height = (round(v * scale) for v in SIZES[view])
         if view == "panel":
             height = self._room(hwnd, scale)
-        level = HWND_TOPMOST if self.pinned else HWND_NOTOPMOST
         for _ in range(3):  # the browser may answer with a slightly different size
             outer, page = _rect(hwnd), _page(hwnd)
             left, top = page.left, page.top
             if centre:
                 area = _monitor(_u.MonitorFromWindow(None, 1)).rcWork
                 left, top = area.left + (area.right - area.left - width) // 2, area.top + round(MARGIN * scale)
+                if self.pinned and self.pin_place:
+                    spot = w.POINT(self.pin_place[0] + width // 2, self.pin_place[1] + 20)
+                    if _u.MonitorFromPoint(spot, 0):  # that screen is still connected
+                        left, top = self.pin_place
             extra_w = (outer.right - outer.left) - (page.right - page.left)
             extra_h = (outer.bottom - outer.top) - (page.bottom - page.top)
             x, y = left - (page.left - outer.left), top - (page.top - outer.top)
-            _u.SetWindowPos(hwnd, level, x, y, width + extra_w, height + extra_h, SWP_SHOWWINDOW | SWP_NOACTIVATE)
+            _u.SetWindowPos(hwnd, HWND_TOPMOST, x, y, width + extra_w, height + extra_h, SWP_SHOWWINDOW | SWP_NOACTIVATE)
             time.sleep(0.06)
             page = _page(hwnd)
             if (page.right - page.left, page.bottom - page.top) == (width, height):
@@ -406,7 +419,7 @@ class Desktop:
     def drag(self) -> None:
         """Move the widget with the pointer until the mouse button is let go."""
         hwnd = self.find_widget()
-        if not hwnd:
+        if not hwnd or self.pinned:
             return
         point, start = w.POINT(), _rect(hwnd)
         _u.GetCursorPos(ctypes.byref(point))
@@ -417,6 +430,9 @@ class Desktop:
             _u.SetWindowPos(hwnd, None, point.x + dx, point.y + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | 0x4)
             time.sleep(0.008)
 
+    def mouse_down(self) -> bool:
+        return any(_u.GetAsyncKeyState(button) < 0 for button in (1, 2))
+
     def minimize(self) -> None:
         if hwnd := self.find_widget():
             _u.ShowWindow(hwnd, SW_MINIMIZE)
@@ -425,11 +441,15 @@ class Desktop:
         if hwnd := self.find_widget():
             _u.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
-    def pin(self, on: bool) -> bool:
-        """Keep the widget above other windows, or let it go behind them."""
+    def on_top(self) -> None:
+        if hwnd := self.find_widget():
+            flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            _u.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+
+    def pin(self, on: bool) -> list[int] | None:
+        """Fix the widget where it is now, or let it be moved again. Returns the place it is fixed at."""
         self.pinned = on
-        hwnd = self.find_widget() if WINDOWS else None
-        if not hwnd:
-            return False
-        level = HWND_TOPMOST if on else HWND_NOTOPMOST
-        return bool(_u.SetWindowPos(hwnd, level, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+        hwnd = self.find_widget() if WINDOWS and on else None
+        page = _page(hwnd) if hwnd else None
+        self.pin_place = [page.left, page.top] if page else None
+        return self.pin_place

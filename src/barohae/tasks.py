@@ -141,6 +141,7 @@ class Tasks:
         self.login: dict | None = None  # a sign-in the settings page waits for
         self.step = ""
         self.opened_at = -1000.0
+        self.own = {"n": 0, "do": ""}  # what the AI wants the widget itself to do
         self.sparing_until = 0.0  # the key ran into its limit: no thinking ahead, which costs requests
         self.id = 0
         self.running = False
@@ -188,6 +189,7 @@ class Tasks:
                 "step": self.step if self.running else "",
                 "confirm": self.question,
                 "login": self.login,
+                "own": self.own,
                 "ready": self.ready(),
                 "ai": self.settings.active,
                 "pinned": self.desktop.pinned,
@@ -218,6 +220,8 @@ class Tasks:
             self.step = line[7:]
         elif line.startswith("[limited]"):
             self.sparing_until = time.monotonic() + SPARING_S
+        elif line.startswith("[self] "):
+            self.own = {"n": self.own["n"] + 1, "do": line[7:]}
         elif line.startswith("[why] "):
             self.ai_error = line[6:]
         elif line.startswith("[confirm-done]"):

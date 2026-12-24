@@ -14,9 +14,10 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 from . import connections
+from .cli_ai import ask_again
 from .desktop import WINDOWS, Desktop
 from .settings import AIS, METHODS, MODEL_NAME, Settings
-from .tasks import Tasks
+from .tasks import Tasks, log_error
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("BAROHAE_PORT", "8766"))
@@ -45,6 +46,7 @@ class App:
         self.settings = Settings()
         self.desktop = Desktop()
         self.desktop.pinned, self.desktop.keeps_top = self.settings.pinned, True
+        self.desktop.pin_place = self.settings.place
         self.tasks = Tasks(self.settings, self.desktop, f"{self.url}/v1")
         self.quit = threading.Event()
 
@@ -163,8 +165,8 @@ class App:
                 self.desktop.fit(height)
         elif action == "pin":
             self.settings.pinned = body.get("on") is True
+            self.settings.place = self.desktop.pin(self.settings.pinned)
             self.settings.save()
-            self.desktop.pin(self.settings.pinned)
             self.tasks.bump()
         elif action == "show":
             if not self.show():
@@ -301,8 +303,9 @@ class Handler(BaseHTTPRequestHandler):
                     send(line + "\n")
 
         try:
-            whole = ai.ask(body.get("messages") or [], on_text)
+            whole = ask_again(ai, body.get("messages") or [], on_text)
         except (RuntimeError, KeyError) as exc:
+            log_error(f"{type(ai).__name__} {ai.model}: {exc}")
             self.app.tasks.fail(str(exc), number)
             if not started:
                 self._json(500, {"error": {"message": str(exc)}})

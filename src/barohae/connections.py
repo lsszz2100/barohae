@@ -10,11 +10,11 @@ import time
 import urllib.error
 import urllib.request
 
-from .cli_ai import NO_WINDOW, child_env, cli_error, find_program, gemini_home, kill_tree, list_models
+from .cli_ai import NO_WINDOW, GeminiSignIn, child_env, cli_error, find_program, gemini_home, kill_tree, list_models
 from .paths import work_dir
 from .settings import MODEL_NAME
 
-LOGIN = {"claude": ["auth", "login"], "gpt": ["login"], "gemini": ["--skip-trust"]}
+LOGIN = {"claude": ["auth", "login"], "gpt": ["login"]}
 MODELS_URL = {
     "claude": "https://api.anthropic.com/v1/models/",
     "gpt": "https://api.openai.com/v1/models/",
@@ -120,27 +120,41 @@ def check_cli(name: str) -> str:
     return cli_error("not logged in")
 
 
-def login(name: str) -> subprocess.Popen:
+def login(name: str) -> subprocess.Popen | GeminiSignIn:
     """Open the program's own sign-in, which continues in the browser."""
     if sys.platform != "win32":
         raise RuntimeError("Windows에서만 로그인할 수 있습니다.")
+    if name == "gemini":
+        find_program(name)
+        return GeminiSignIn()
+    quiet = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=7)  # minimised, not in front
     return subprocess.Popen(
-        [find_program(name), *LOGIN[name]], cwd=work_dir(), env=child_env(name),
+        [find_program(name), *LOGIN[name]], cwd=work_dir(), env=child_env(name), startupinfo=quiet,
         creationflags=subprocess.CREATE_NEW_CONSOLE,
     )  # fmt: skip
 
 
-def wait_for_login(name: str, window: subprocess.Popen) -> str:
+def _end(window: subprocess.Popen | GeminiSignIn) -> None:
+    if isinstance(window, GeminiSignIn):
+        window.close()
+    else:
+        kill_tree(window)
+
+
+def wait_for_login(name: str, window: subprocess.Popen | GeminiSignIn) -> str:
     """Wait until the user has signed in in the browser. Returns "" then, else what went wrong."""
     deadline = time.monotonic() + LOGIN_S
     while time.monotonic() < deadline:
         time.sleep(2)
         closed = window.poll() is not None
         if not check_cli(name):
-            if not closed:
-                kill_tree(window)  # Gemini's window would stay open as a chat
+            for _ in range(10):  # let it finish writing
+                if window.poll() is not None:
+                    return ""
+                time.sleep(0.3)
+            _end(window)
             return ""
         if closed:
             return "로그인을 마치지 못했습니다. 다시 시도해 주세요."
-    kill_tree(window)
+    _end(window)
     return "로그인 시간이 지났습니다. 다시 시도해 주세요."

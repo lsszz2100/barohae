@@ -115,18 +115,33 @@ class _Header(ctypes.Structure):
     ]  # fmt: skip
 
 
+def _mouse() -> tuple[float, float]:
+    point = w.POINT()
+    ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+    return float(point.x), float(point.y)
+
+
 class Pointer:
     """The arrow's window. It lives in its own thread and is only visible while a task works."""
 
     def __init__(self) -> None:
         self.inbox: queue.Queue = queue.Queue()
         self.shown = False
+        self.at: tuple[float, float] | None = None  # where the arrow is; the user's own mouse is elsewhere
         if sys.platform == "win32":
             threading.Thread(target=self._run, daemon=True, name="pointer").start()
 
     def step(self, label: str) -> None:
         self.shown = True
         self.inbox.put(("step", label))
+
+    def glide(self, end: tuple[float, float]) -> float:
+        """Move the arrow there. Returns how long that takes."""
+        start = self.at or _mouse()
+        self.at = end
+        length = glide_time(math.dist(start, end))
+        self.inbox.put(("glide", (start, end, length)))
+        return length
 
     def click(self) -> None:
         self.inbox.put(("click", ""))
@@ -142,12 +157,15 @@ class Pointer:
             print(f"the work pointer is off: {exc}", flush=True)
             return
         label, visible, clicked, drawn = "", False, -1.0, None
+        path, began = None, 0.0
         while True:
             try:
                 kind, text = self.inbox.get(timeout=0.016 if visible else None)
                 while True:
                     if kind == "step":
                         label, visible = text, True
+                    elif kind == "glide":
+                        path, began = text, time.monotonic()
                     elif kind == "click":
                         clicked = time.monotonic()
                     else:
@@ -159,7 +177,11 @@ class Pointer:
             window.pump()
             if not visible:
                 continue
-            x, y, flip = window.place()
+            if path is None:
+                path = (_mouse(), _mouse(), 0.0)
+            start, end, length = path
+            done = 1.0 if length <= 0 else min(1.0, (time.monotonic() - began) / length)
+            x, y, flip = window.place(glide_point(start, end, done))
             ripple = min(1.0, (time.monotonic() - clicked) / RIPPLE_S)
             look = (label, round(ripple * 8), flip)
             if look != drawn:
@@ -203,10 +225,9 @@ class _Window:
         u.ReleaseDC(None, screen)
         self.visible = False
 
-    def place(self) -> tuple[int, int, bool]:
-        """Top left of the window for the mouse's position, and whether the label goes to its left."""
-        point = w.POINT()
-        self.user.GetCursorPos(ctypes.byref(point))
+    def place(self, tip_at: tuple[float, float]) -> tuple[int, int, bool]:
+        """Top left of the window for the arrow's position, and whether the label goes to its left."""
+        point = w.POINT(round(tip_at[0]), round(tip_at[1]))
         info = (w.DWORD * 10)(40)
         self.user.GetMonitorInfoW(self.user.MonitorFromPoint(point, 2), info)
         right = ctypes.c_long(info[3]).value

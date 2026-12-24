@@ -18,7 +18,7 @@ METHODS = ("cli", "api")
 API_VENDOR = {"claude": "anthropic", "gpt": "openai", "gemini": "gemini"}
 KEY_ENV = {"claude": "ANTHROPIC_API_KEY", "gpt": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
 DEFAULT_MODEL = {
-    ("claude", "cli"): "sonnet",
+    ("claude", "cli"): "claude-sonnet-5-6",
     ("claude", "api"): "claude-haiku-5-5",
     ("gpt", "cli"): "gpt-6.1-terra",
     ("gpt", "api"): "gpt-6-luna",
@@ -64,7 +64,8 @@ class Settings:
         self.lock = threading.RLock()
         self.active = "claude"
         self.confirm = False
-        self.pinned = True
+        self.pinned = False
+        self.place: list[int] | None = None  # where the pinned widget belongs
         self.ai = {name: {"method": "cli", "models": {}} for name in AIS}
         self.keys: dict[str, str] = {}
         self._load()
@@ -74,7 +75,10 @@ class Settings:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             self.active = saved["active"] if saved.get("active") in AIS else "claude"
             self.confirm = saved.get("confirm") is True
-            self.pinned = saved.get("pinned") is not False
+            self.pinned = saved.get("pinned") is True
+            place = saved.get("place")
+            if isinstance(place, list) and len(place) == 2 and all(type(v) is int for v in place):
+                self.place = place
             for name in AIS:
                 entry = saved.get("ai", {}).get(name, {})
                 if entry.get("method") in METHODS:
@@ -89,7 +93,7 @@ class Settings:
     def save(self) -> None:
         with self.lock:
             data = {
-                "active": self.active, "confirm": self.confirm, "pinned": self.pinned, "ai": self.ai, "keys": self.keys,
+                "active": self.active, "confirm": self.confirm, "pinned": self.pinned, "place": self.place, "ai": self.ai, "keys": self.keys,
             }  # fmt: skip
             temp = self.path.with_suffix(".tmp")
             temp.write_text(json.dumps(data, indent=1), encoding="utf-8")

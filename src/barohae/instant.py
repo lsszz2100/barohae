@@ -44,10 +44,16 @@ _OPEN = (
     rf"(?:(?:열어|켜|틀어|띄워|추가해|만들어|들어가|접속해|이동해|실행해|가){_ASK}"
     r"|(?:열|켜|접속하|들어가|이동하|실행하)(?:라고|라니까|자))"
 )
-_TAB = r"(?:새\s*)?(?:탭|텝)(?:을|를)?\s*(?:하나|한\s*개)?(?:를|만)?\s*(?:더\s*)?"
+_COUNT = r"(?:하나|한\s*개|1\s*개)?(?:를|만)?\s*"
+_TAB = r"(?:(?:새로운|새|빈)\s*)?(?:탭|텝)(?:을|를)?\s*(?:하나|한\s*개)?(?:를|만)?\s*(?:더\s*)?"
 _FILLER = re.compile(r"^(?:오케이|음+|자|야|어|응|아니|그럼|그러면|이제|지금|저기|거기서?|거기에|여기서?|빨리|바로|그냥)[\s,]+")
 _names = "|".join(sorted(SITES, key=len, reverse=True))
 _NEW_TAB = re.compile(rf"^{_BROWSER}{_TAB}{_OPEN}$")
+_START_AND = r"(?:열고|켜고|띄우고|실행하고|열어서|켜서|띄워서|실행해서|들어가서)"
+_BROWSER_AND_TAB = re.compile(
+    rf"^(?:구글\s*)?(?P<browser>크롬|엣지|에지|웨일)(?:\s*(?:브라우저|창))?(?:을|를)?\s*{_COUNT}{_START_AND}\s*"
+    rf"(?:그리고\s*)?(?:거기(?:에|서|에서|에다가?)?\s*)?{_TAB}{_OPEN}$"
+)
 _SITE = re.compile(
     rf"^{_BROWSER}(?:{_TAB}(?:에|에서|로)?\s*)?(?P<site>{_names})(?:\s*(?:사이트|홈페이지|창))?(?:을|를|에|로)?\s*{_OPEN}$"
 )
@@ -102,6 +108,8 @@ def match(text: str, front_exe: str | None = None) -> Instant | None:
     for pattern, keys, reply, browser_only in _KEYS:
         if pattern.match(s):
             return Instant(reply, keys=keys) if in_browser or not browser_only else None
+    if m := _BROWSER_AND_TAB.match(s):
+        return Instant("새 탭을 열었습니다.", NEW_TAB, BROWSERS[m["browser"]])
     if m := _NEW_TAB.match(s):
         browser = BROWSERS.get(m["browser"] or "")
         if browser is None and not in_browser:

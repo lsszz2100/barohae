@@ -71,9 +71,12 @@ def gemini_home() -> Path:
     """Gemini's sign-in for Barohae only, so the user's own Gemini settings stay as they are."""
     folder = data_dir() / "gemini"
     config = folder / ".gemini" / "settings.json"
-    if not config.exists():
+    # With this setting but no sign-in, the program would open the sign-in page each time it starts.
+    signed_in = (config.parent / "oauth_creds.json").exists()
+    wanted = '{"security": {"auth": {"selectedType": "oauth-personal"}}}' if signed_in else "{}"
+    if not config.exists() or ("oauth-personal" in config.read_text(encoding="utf-8")) != signed_in:
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text('{"security": {"auth": {"selectedType": "oauth-personal"}}}', encoding="utf-8")
+        config.write_text(wanted, encoding="utf-8")
     return folder
 
 
@@ -85,6 +88,7 @@ def child_env(name: str) -> dict[str, str]:
         env["MAX_THINKING_TOKENS"] = "0"
     if name == "gemini":
         env["GEMINI_CLI_HOME"] = str(gemini_home())
+        env["GEMINI_CLI_NO_RELAUNCH"] = "true"  # starts one program instead of two
     return env
 
 
@@ -97,18 +101,21 @@ def kill_tree(proc: subprocess.Popen) -> None:
         proc.kill()
 
 
+DIED = "AI 프로그램이 멈췄습니다. 다시 말씀해 주세요."
+
+
 def cli_error(output: str, code: int | None = 1) -> str:
     """The reason a program failed, in words the user can act on."""
     if re.search(r"API key not valid|API_KEY_INVALID", output):
         return "API 키가 유효하지 않습니다. 설정에서 다시 등록해 주세요."
-    if re.search(r"not logged in|please run /login|authentication required|unauthori[sz]ed|sign in", output, re.I):
+    if re.search(r"not logged in|API key is missing|please run /login|authentication required|unauthori[sz]ed|sign in", output, re.I):
         return "로그인이 필요합니다. 설정에서 로그인해 주세요."
     errors = [line.strip() for line in output.splitlines() if re.match(r"\s*error\b", line, re.I)]
     reason = errors[-1] if errors else output.strip()[-300:]
     if re.search(r"usage limit|hit your [^.]{0,20}limit|rate limit|quota", reason, re.I):
         when = re.search(r"(?:try again at|resets?(?: at)?)\s+([^.\n]+)", reason, re.I)
         return "AI 사용 한도가 소진되었습니다. " + (f"{when[1].strip()} 이후 다시 쓰거나 " if when else "") + "다른 AI를 선택해 주세요."
-    return (reason or f"프로그램 종료 코드 {code}")[:300]
+    return (reason or f"{DIED} (종료 코드 {code})")[:300]
 
 
 def split_messages(messages: list[dict]) -> tuple[str, list[tuple[str, str]]]:
@@ -233,7 +240,7 @@ class Process:
                 self.proc.stdin.flush()
         except (OSError, ValueError) as exc:
             self.close()
-            raise RuntimeError(f"AI 연결이 끊겼습니다: {exc}") from None
+            raise RuntimeError(f"{DIED} ({exc})") from None
 
     def receive(self, deadline: float) -> dict:
         while True:
@@ -298,7 +305,7 @@ class Claude:
         self.closed = False
 
     def warm(self) -> None:
-        if self.closed or self.spare or (self.warming and self.warming.is_alive()):
+        if self.closed or (self.spare and self.spare.alive()) or (self.warming and self.warming.is_alive()):
             return
         self.warming = threading.Thread(target=self._warm, daemon=True)
         self.warming.start()
@@ -356,7 +363,8 @@ class Claude:
                     self.warming.join(60)
                 if session:
                     session.close()
-                session, self.spare = self.spare or ClaudeSession(self.model), None
+                spare, self.spare = self.spare, None
+                session = spare if spare and spare.alive() else ClaudeSession(self.model)
                 self.current = session
                 self.warm()
             content = [
@@ -599,6 +607,39 @@ class Gemini(RpcAI):
         return "".join(text)
 
 
+# Usable, but an installed program that is not the latest leaves them out of its list.
+NEW_CLAUDE = [
+    {"id": "claude-sonnet-5-6", "name": "Sonnet 5.6"},
+    {"id": "claude-opus-5-6", "name": "Opus 5.6"},
+]
+
+
+class GeminiSignIn:
+    """Google's sign-in page in the browser, without a console window. Used like a running program."""
+
+    def __init__(self) -> None:
+        self.process: RpcProcess | None = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.process = Gemini("", Memory()).start()
+            self.process.request("authenticate", {"methodId": "oauth-personal"}, 300)
+        except RuntimeError:
+            pass  # the caller looks at the sign-in itself
+        finally:
+            if self.process:
+                self.process.close()
+
+    def poll(self) -> int | None:
+        return None if self.thread.is_alive() else 0
+
+    def close(self) -> None:
+        if self.process:
+            self.process.close()
+
+
 def list_models(name: str) -> list[dict]:
     """The models this sign-in may use: [{"id", "name"}]."""
     if name == "claude":
@@ -609,7 +650,9 @@ def list_models(name: str) -> list[dict]:
             while (event := session.receive(deadline)).get("type") != "control_response":
                 pass
             found = ((event.get("response") or {}).get("response") or {}).get("models") or []
-            return [{"id": m["value"], "name": m.get("displayName")} for m in found if m.get("value") != "default"]
+            listed = [{"id": m["value"], "name": m.get("displayName")} for m in found if m.get("value") != "default"]
+            known = {m.get("resolvedModel") or m["value"] for m in found}
+            return [m for m in NEW_CLAUDE if m["id"] not in known] + listed
         finally:
             session.close()
     ai = KINDS[name]("", Memory())
@@ -626,6 +669,23 @@ def list_models(name: str) -> list[dict]:
 
 
 KINDS = {"claude": Claude, "gpt": Codex, "gemini": Gemini}
+
+
+def ask_again(ai, messages: list[dict], on_text: OnText) -> str:
+    """Ask; when the program had died and said nothing yet, start it afresh and ask once more."""
+    heard = False
+
+    def listen(piece: str) -> None:
+        nonlocal heard
+        heard = True
+        on_text(piece)
+
+    try:
+        return ai.ask(messages, listen)
+    except RuntimeError as exc:
+        if heard or not str(exc).startswith(DIED) or getattr(ai, "closed", False):
+            raise
+        return ai.ask(messages, listen)
 
 
 class CliAIs:

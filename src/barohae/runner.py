@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
 import re
 import sys
@@ -50,8 +49,8 @@ from .engine.tasks import TaskStore
 from .engine.telemetry import Telemetry
 from .engine.types import Frame
 from .paths import data_dir
-from .pointer import Pointer, glide_point, glide_time, step_text
-from .rules import RULES
+from .pointer import Pointer, step_text
+from .rules import RULES, SELF_ACTIONS
 
 CONFIRM_S = 600
 AFTER_ANSWER_S = 1.0
@@ -60,9 +59,13 @@ OPEN_S = 2.5  # longest wait for something just opened to come to the front
 LOOK_AGAIN_S = (1.5, 3.0)  # before believing that something failed: a second and a third look
 MAX_LOOKS = 6
 OTHER_WAYS = 2  # times the model is sent back to try another way before "it cannot be done" is accepted
+SELF = re.compile(r"barohae ([a-z-]+)")  # what the model may do to the widget itself
 NEEDS_USER = re.compile(r"로그인|비밀번호|인증|권한|결제|캡차|한도")
 RECOVERIES = 2  # times a task that broke off is taken up again
 OPENS = ("open", "click", "double", "press")
+MOUSE_EVENTS = ("mouse_move", "mouse_drag", "mouse_down", "mouse_up", "scroll")
+MOUSE_BACK_S = 0.04  # some programs look where the mouse is just after the click
+USER_DRAG_S = 3.0
 MAY_OPEN_S = 5.0  # a window that comes up this soon after such an action belongs to the task
 REPEAT_WAIT_MS = 10000
 HELD_S = 15  # a held task that never gets its go is dropped
@@ -100,11 +103,13 @@ class WidgetExecutor(Executor):
 
     desktop: Desktop
     max_wait = MAX_WAIT_MS
-    pointer: Pointer | None = None
+    arrow: Pointer | None = None  # `pointer` is the engine's name for the last position
     named: dict[tuple[int, int], str] = {}  # clickable items by position
     step = ""
     window = None  # where the task works
     last: tuple[str, float] = ("", 0.0)  # last action and when
+    home: tuple[float, float] | None = None  # where the user's mouse belongs while it is borrowed
+    left_at: tuple[float, float] | None = None
 
     def show(self, step: str) -> None:
         """Tell the user what happens now, next to the mouse and in the widget."""
@@ -112,27 +117,48 @@ class WidgetExecutor(Executor):
             return
         self.step = step
         tell(f"[step] {step}")
-        if self.pointer and self.live:
-            self.pointer.step(step)
+        if self.arrow and self.live:
+            self.arrow.step(step)
 
     async def _post_events(self, res):
-        first = res.events[0] if res.events else None
-        if self.live and WINDOWS and first and first.kind == "mouse_move" and first.x is not None:
-            await self.glide((first.x, first.y), first.flags)
-            if self.pointer and any(e.kind == "mouse_down" for e in res.events):
-                self.pointer.click()
-        await super()._post_events(res)
+        """The arrow is the AI's own mouse. Windows has only one real mouse, so it is borrowed for the moment of the
+        click and put back where the user had it."""
+        aimed = [e for e in res.events if e.kind in MOUSE_EVENTS and e.x is not None]
+        if not (self.live and WINDOWS and aimed):
+            return await super()._post_events(res)
+        if self.arrow:
+            await asyncio.sleep(self.arrow.glide((aimed[0].x, aimed[0].y)))
+        await self.mouse_free()
+        if self.killswitch.stopped:
+            res.error = "stopped by kill switch"
+            return None
+        now = cursor_position()
+        if self.home is None or now != self.left_at:  # not still where a hover left it
+            self.home = now
+        if self.arrow and any(e.kind == "mouse_down" for e in aimed):
+            self.arrow.click()
+            if aimed[-1].kind == "mouse_up" and any(e.kind == "mouse_drag" for e in aimed):
+                self.arrow.glide((aimed[-1].x, aimed[-1].y))
+        try:
+            return await super()._post_events(res)
+        finally:
+            if res.command.verb == "move" or self.held.button:  # a menu that opens under the mouse needs it there
+                self.left_at = cursor_position()
+            else:
+                await asyncio.sleep(MOUSE_BACK_S)
+                self.give_back()
 
-    async def glide(self, end: tuple[float, float], flags: int) -> None:
-        """Move the mouse there visibly instead of jumping."""
-        start = cursor_position()
-        if start is None:
-            return
-        began, length = time.monotonic(), glide_time(math.dist(start, end))
-        while (passed := time.monotonic() - began) < length and not self.killswitch.stopped:
-            x, y = glide_point(start, end, passed / length)
-            self.backend.post(OSEvent("mouse_move", x, y, flags=flags))
-            await asyncio.sleep(0.008)
+    def give_back(self) -> None:
+        """Put the user's mouse back where it was."""
+        home, self.home = self.home, None
+        if home:
+            self.backend.post(OSEvent("mouse_move", *home))
+
+    async def mouse_free(self) -> None:
+        """Wait while the user drags something."""
+        until = time.monotonic() + USER_DRAG_S
+        while self.desktop.mouse_down() and time.monotonic() < until and not self.killswitch.stopped:
+            await asyncio.sleep(0.03)
 
     async def execute(self, cmd, frame):
         at = (cmd.args.get("x"), cmd.args.get("y"))
@@ -142,6 +168,10 @@ class WidgetExecutor(Executor):
         if cmd.verb == "open":
             result = ExecResult(cmd)
             url = cmd.args["text"]
+            if (own := SELF.fullmatch(url.replace("%20", " "))) and own[1] in SELF_ACTIONS:
+                tell(f"[self] {own[1]}")
+                result.injected, result.posted_t = True, self.clock.now()
+                return result
             if url.startswith(("https://", "http://")):
                 result.error = link_error(url)
                 target = {"url": url}
@@ -177,7 +207,6 @@ class WidgetExecutor(Executor):
         else:
             self.window = self.desktop.front()[0]
 
-
     async def opened(self, before: tuple) -> None:
         """Go on as soon as the new window or page is in front."""
         deadline = time.monotonic() + OPEN_S
@@ -206,6 +235,8 @@ class WidgetBrain(Brain):
 
     def interrupt(self, reason="user input", keycode=None, at=None):
         """Using the widget, or nudging the mouse while the model still thinks, is not a takeover."""
+        if reason in ("user key_down", "user scroll") and self._turn_commands == 0:
+            return  # typing elsewhere while the model still thinks does not make its answer wrong
         if reason.startswith("user mouse"):
             now = time.monotonic()
             if self._answering or now - (self._answered_t or 0) < AFTER_ANSWER_S:
@@ -216,6 +247,9 @@ class WidgetBrain(Brain):
                 self.last_move = now
             if WINDOWS and self.desktop.pointer_on_widget():
                 return
+            window = getattr(self.executor, "window", None)
+            if self._turn_commands == 0 and window and self.desktop.under_pointer() != window:
+                return  # a click in another window leaves the answer usable
         super().interrupt(reason, keycode, at)
 
     async def _turn(self, turn):
@@ -439,7 +473,7 @@ class Runner:
         log = Telemetry(data_dir() / "logs", clock, enabled=os.environ.get("BAROHAE_LOG") == "1")
         self.stop = stop = KillSwitch()
         executor = WidgetExecutor(make_input_backend(live), clock, stop, live=live)
-        executor.desktop, executor.pointer = self.desktop, self.pointer
+        executor.desktop, executor.arrow = self.desktop, self.pointer
         loop = asyncio.get_running_loop()
 
         def capture_lost() -> None:
@@ -491,7 +525,9 @@ class Runner:
                 def on_input(kind, keycode=None, at=None):
                     loop.call_soon_threadsafe(brain.interrupt, f"user {kind}", keycode, at or time.monotonic())
 
-                monitor = UserInputMonitor(stop, on_user_input=on_input, on_kill=lambda: None).start()
+                monitor = UserInputMonitor(stop, on_user_input=on_input, on_kill=lambda: None)
+                monitor.ignored = frozenset({"mouse_move"})  # the user may use the mouse meanwhile
+                monitor.start()
                 brain.user_idle = monitor.idle_for
                 if monitor.error:
                     out(f"result: error after 0 turn(s), 0 command(s) [{monitor.error}]")
@@ -535,6 +571,7 @@ class Runner:
             if self.pointer:
                 self.pointer.hide()
             executor.release_all()
+            executor.give_back()
             if monitor:
                 monitor.stop()
             await asyncio.to_thread(capturer.stop)
