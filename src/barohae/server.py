@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from . import connections
 from .cli_ai import ask_again
 from .desktop import WINDOWS, Desktop
+from .paths import local_key
 from .settings import AIS, METHODS, MODEL_NAME, Settings
 from .tasks import DONE, Tasks, log_error
 
@@ -28,6 +29,10 @@ FILES = {
     "/icon.png": ("icon.png", "image/png"),
     "/favicon.ico": ("icon.ico", "image/x-icon"),
 }
+ACTIONS = {
+    "run", "stop", "confirm", "options", "connect", "login", "models", "forget", "glance", "draft", "step", "window",
+}  # fmt: skip
+KEY_HEADER = "X-Barohae-Key"
 MAX_BODY = 30 * 1024 * 1024
 CSP = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; "
@@ -43,6 +48,8 @@ class App:
     def __init__(self, port: int = PORT) -> None:
         self.url = f"http://{HOST}:{port}"
         self.hosts = {f"{HOST}:{port}", f"localhost:{port}"}
+        self.key = local_key()
+        self.signing: object = None  # the sign-in that is open
         self.settings = Settings()
         self.desktop = Desktop()
         self.desktop.pinned, self.desktop.keeps_top = self.settings.pinned, True
@@ -51,7 +58,7 @@ class App:
         self.quit = threading.Event()
 
     def show(self) -> bool:
-        return WINDOWS and self.desktop.open_widget(f"{self.url}/widget")
+        return WINDOWS and self.desktop.open_widget(f"{self.url}/widget?key={self.key}")
 
     def _ai(self, body: dict) -> str:
         if body.get("ai") not in AIS:
@@ -134,13 +141,18 @@ class App:
         if not connections.check_cli(name):
             self._signed_in(name)
             return {"done": True}
-        window = connections.login(name)
+        if self.signing:
+            connections.end(self.signing)  # only one sign-in page at a time
+        window = self.signing = connections.login(name)
         self.tasks.login = {"ai": name, "state": "waiting", "text": ""}
 
         def wait() -> None:
             problem = connections.wait_for_login(name, window)
             if (self.tasks.login or {}).get("ai") != name:
                 return  # the user has moved on to another AI
+            if self.signing is not window:
+                return  # or has opened the page once more
+            self.signing = None
             if not problem:
                 self._signed_in(name)
             self.tasks.login = {"ai": name, "state": "failed" if problem else "ok", "text": problem}
@@ -205,17 +217,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(data, ensure_ascii=False).encode())
 
     def _allowed(self) -> bool:
-        """Another website must not be able to drive the computer. Browsers name the calling site in Origin."""
+        """Neither another website nor another account on this PC may drive the computer. Browsers name the calling site in
+        Origin; the widget knows the key from its address."""
         origin = self.headers.get("Origin")
         if self.headers.get("Host") in self.app.hosts and (
             origin is None or origin.removeprefix("http://") in self.app.hosts
         ):
-            return True
+            given = self.headers.get(KEY_HEADER) or ""
+            if not self.path.startswith("/api/") or hmac.compare_digest(given.encode(), self.app.key.encode()):
+                return True
         self.close_connection = True
         length = self.headers.get("Content-Length") or "0"
         if length.isdigit() and int(length) <= 65536:
             self.rfile.read(int(length))  # closing with unread data would cut off the answer
-        self._json(403, {"error": "허용되지 않은 출처입니다."})
+        self._json(403, {"error": "허용되지 않은 요청입니다."})
         return False
 
     def _body(self) -> dict | None:
@@ -259,16 +274,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/v1/chat/completions":
             self._complete(body)
             return
-        actions = {
-            "/api/run": self.app.run, "/api/stop": self.app.stop, "/api/confirm": self.app.confirm,
-            "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login, "/api/models": self.app.models,
-            "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/draft": self.app.draft, "/api/step": self.app.step, "/api/window": self.app.window,
-        }  # fmt: skip
-        if path not in actions:
+        action = path.removeprefix("/api/")
+        if path == action or action not in ACTIONS:
             self._json(404, {"error": "not found"})
             return
         try:
-            self._json(200, actions[path](body))
+            self._json(200, getattr(self.app, action)(body))
         except (Refused, RuntimeError, OSError) as exc:
             self._json(400, {"error": str(exc)})
 
@@ -332,7 +343,7 @@ class Server(ThreadingHTTPServer):
 
 def show_running() -> bool:
     """Barohae is already on: only show its widget."""
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", KEY_HEADER: local_key()}
     try:
         urlopen(Request(f"http://{HOST}:{PORT}/api/window", b'{"action": "show"}', headers), timeout=20).close()
         return True

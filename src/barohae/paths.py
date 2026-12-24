@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 
 
@@ -20,3 +21,16 @@ def work_dir() -> Path:
     path = data_dir() / "work"
     path.mkdir(exist_ok=True)
     return path
+
+
+def local_key() -> str:
+    """Known only to this Windows account, so that nobody else on this PC can give the widget orders."""
+    path = data_dir() / "local.key"
+    try:
+        if len(key := path.read_text(encoding="ascii").strip()) >= 32:
+            return key
+    except (OSError, ValueError):
+        pass
+    key = secrets.token_urlsafe(32)
+    path.write_text(key, encoding="ascii")
+    return key

@@ -126,13 +126,11 @@ class Pointer:
 
     def __init__(self) -> None:
         self.inbox: queue.Queue = queue.Queue()
-        self.shown = False
         self.at: tuple[float, float] | None = None  # where the arrow is; the user's own mouse is elsewhere
         if sys.platform == "win32":
             threading.Thread(target=self._run, daemon=True, name="pointer").start()
 
     def step(self, label: str) -> None:
-        self.shown = True
         self.inbox.put(("step", label))
 
     def glide(self, end: tuple[float, float]) -> float:
@@ -147,7 +145,6 @@ class Pointer:
         self.inbox.put(("click", ""))
 
     def hide(self) -> None:
-        self.shown = False
         self.inbox.put(("hide", ""))
 
     def _run(self) -> None:

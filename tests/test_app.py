@@ -15,10 +15,11 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from barohae import apps, connections, instant, runner, server
+from barohae import apps, connections, instant, planner, runner, server
 from barohae.cli_ai import Session, child_env, cli_error, split_messages
 from barohae.durations import lasting, repeating, time_limit
 from barohae.elements import ITEMS, ScreenReader
+from barohae.engine.act.events import OSEvent
 from barohae.engine.brain import Brain
 from barohae.engine.commands import Command, parse_line
 from barohae.engine.providers.anthropic import build_payload
@@ -28,7 +29,8 @@ from barohae.memory import TOTAL_CHARS, Entry, Memory
 from barohae.settings import Settings
 from barohae.pointer import GLIDE_MAX_S, glide_point, glide_time, picture, step_text
 from barohae.routines import Routines
-from barohae.runner import GIVING_UP, WidgetBrain
+from barohae.executor import WidgetExecutor
+from barohae.planner import GIVING_UP, WidgetBrain
 from barohae.tasks import DONE, Reply, Tasks
 
 
@@ -55,6 +57,7 @@ def app(settings, monkeypatch):
 def call(app, method, path, body=None, **headers):
     conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=10)
     sent = {"Content-Type": "application/json"} if method == "POST" else {}
+    sent[server.KEY_HEADER] = app.key
     sent.update({k.replace("_", "-"): v for k, v in headers.items()})
     conn.request(method, path, json.dumps(body or {}) if method == "POST" else None, sent)
     answer = conn.getresponse()
@@ -301,6 +304,14 @@ def test_an_api_run_needs_a_key(tasks):
     assert not tasks.running and "API 키" in tasks.reply.text
 
 
+def test_nobody_else_on_this_pc_can_use_the_server(app):
+    for key in ("", "wrong"):
+        assert call(app, "GET", "/api/status", X_Barohae_Key=key)[0].status == 403
+        assert call(app, "POST", "/api/run", {"text": "x"}, X_Barohae_Key=key)[0].status == 403
+    assert server.local_key() == app.key and app.key.encode() not in call(app, "GET", "/widget")[1]
+    assert call(app, "POST", "/api/_ai")[0].status == 404
+
+
 def test_other_websites_cannot_use_the_server(app):
     assert call(app, "GET", "/api/status")[0].status == 200
     assert call(app, "GET", "/api/status", Host="evil.example")[0].status == 403
@@ -312,7 +323,7 @@ def test_other_websites_cannot_use_the_server(app):
 def test_oversized_and_broken_bodies_are_refused(app):
     assert call(app, "POST", "/api/run", Content_Length=str(server.MAX_BODY + 1))[0].status == 400
     conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=10)
-    conn.request("POST", "/api/run", "[1]", {"Content-Type": "application/json"})
+    conn.request("POST", "/api/run", "[1]", {"Content-Type": "application/json", server.KEY_HEADER: app.key})
     assert conn.getresponse().status == 400
     conn.close()
 
@@ -616,7 +627,7 @@ def test_failure_is_only_said_after_more_looks_and_other_ways(monkeypatch):
 
     monkeypatch.setattr(Brain, "_dispatch", engine_dispatch)
     monkeypatch.setattr(Brain, "_turn", engine_turn)
-    monkeypatch.setattr(runner, "LOOK_AGAIN_S", (0.2, 0.2))
+    monkeypatch.setattr(planner, "LOOK_AGAIN_S", (0.2, 0.2))
     failed = ['say "폴더를 파악할 수 없습니다"', 'done "할 수 없습니다"']
     script = [['open "다운로드"'], failed, failed, failed, ["press win"], failed, failed, failed, failed]
     brain = WidgetBrain.__new__(WidgetBrain)
@@ -681,7 +692,7 @@ def test_the_widget_shows_the_current_step(tasks):
 def focus_run(last, front):
     """What the executor does before a key when `front` is in front and the task works in window 1."""
     calls = []
-    executor = runner.WidgetExecutor.__new__(runner.WidgetExecutor)
+    executor = WidgetExecutor.__new__(WidgetExecutor)
     executor.desktop = SimpleNamespace(front=lambda: (front, ""), keep_front=lambda hwnd: calls.append(hwnd) or front != hwnd)
     executor.window, executor.last = 1, last
     asyncio.run(executor.hold_focus())
@@ -832,14 +843,14 @@ def test_pinning_is_kept_for_the_next_start(app, monkeypatch):
 def mouse_run(monkeypatch, line, kinds, mouse=(500.0, 400.0)):
     """Where the real mouse goes for one command."""
     posted = []
-    executor = runner.WidgetExecutor.__new__(runner.WidgetExecutor)
+    executor = WidgetExecutor.__new__(WidgetExecutor)
     executor.backend = SimpleNamespace(post=lambda e: posted.append((e.kind, e.x, e.y)))
     executor.live, executor.killswitch = True, SimpleNamespace(stopped=False)
     executor.user_event_count, executor.held = None, SimpleNamespace(keys=[], button=None)
     executor.desktop = SimpleNamespace(mouse_down=lambda: False)
-    monkeypatch.setattr(runner, "WINDOWS", True)
-    monkeypatch.setattr(runner, "cursor_position", lambda: posted[-1][1:] if posted else mouse)
-    events = [runner.OSEvent(kind, 10.0, 20.0) for kind in kinds]
+    monkeypatch.setattr("barohae.executor.WINDOWS", True)
+    monkeypatch.setattr("barohae.executor.cursor_position", lambda: posted[-1][1:] if posted else mouse)
+    events = [OSEvent(kind, 10.0, 20.0) for kind in kinds]
     result = SimpleNamespace(events=events, command=SimpleNamespace(verb=line), error=None)
     asyncio.run(executor._post_events(result))
     return executor, posted
@@ -887,13 +898,13 @@ def test_the_real_executor_goes_on_after_a_click(monkeypatch):
 
     steps, posted = [], []
     arrow = SimpleNamespace(step=steps.append, glide=lambda end: 0.0, click=lambda: None)
-    executor = runner.WidgetExecutor(SimpleNamespace(post=posted.append), SessionClock(), live=True)
+    executor = WidgetExecutor(SimpleNamespace(post=posted.append), SessionClock(), live=True)
     executor.arrow = arrow
     executor.desktop = SimpleNamespace(
         mouse_down=lambda: False, focus_target=lambda: None, keep_front=lambda hwnd: False, front=lambda: (1, "")
     )
-    monkeypatch.setattr(runner, "WINDOWS", True)
-    monkeypatch.setattr(runner, "cursor_position", lambda: (500.0, 400.0))
+    monkeypatch.setattr("barohae.executor.WINDOWS", True)
+    monkeypatch.setattr("barohae.executor.cursor_position", lambda: (500.0, 400.0))
     display = runner.pick_display(0) if sys.platform == "win32" else None
     if display is None:
         pytest.skip("needs a Windows display")
@@ -959,7 +970,7 @@ def test_everyday_words_for_a_browser_and_a_blank_tab():
 def test_using_another_window_does_not_throw_the_answer_away(monkeypatch):
     seen = []
     monkeypatch.setattr(Brain, "interrupt", lambda self, reason, *_: seen.append(reason))
-    monkeypatch.setattr(runner, "WINDOWS", True)
+    monkeypatch.setattr(planner, "WINDOWS", True)
     brain = WidgetBrain.__new__(WidgetBrain)
     brain._answering, brain._answered_t, brain._turn_commands = False, 0, 0
     under = [2]
@@ -1009,7 +1020,7 @@ def test_what_the_user_adds_does_not_waste_the_answer(monkeypatch):
     brain = WidgetBrain.__new__(WidgetBrain)
     brain.task, brain.feedback = "뉴스 검색해", []
     brain.take_note("첫 번째 기사 눌러줘")
-    assert not stopped and runner.NOTED in brain.feedback[0]
+    assert not stopped and planner.NOTED in brain.feedback[0]
     brain.take_note("아니 날씨 말고 뉴스")
     assert stopped == ["needs_replan"]
 
@@ -1018,3 +1029,28 @@ def test_apps_are_known_by_their_english_names(monkeypatch):
     monkeypatch.setattr(apps, "installed", lambda: {"googlechrome": "Chrome"})
     assert apps.find("chrome") == apps.find("크롬") == "shell:AppsFolder\\Chrome"
     assert apps.find("notepad") == "notepad.exe" and not apps.find("nothing like this")
+
+
+def test_no_step_said_in_quick_succession_is_lost(tasks):
+    tasks.start(["보고서 정리해줘"])
+    for step in ("제목 바꿔줘", "표 넣어줘", "저장해줘"):
+        tasks.start([step])
+    tasks._line(tasks.worker, "[note] 제목 바꿔줘")
+    assert tasks.late == ["표 넣어줘", "저장해줘"]
+    tasks._line(tasks.worker, "[end] 0")
+    until = time.monotonic() + 3
+    while len(tasks.worker.sent) < 6 and time.monotonic() < until:
+        time.sleep(0.01)
+    assert tasks.worker.sent[-2]["run"]["text"].endswith("표 넣어줘")
+    assert tasks.worker.sent[-1] == {"note": "저장해줘"}
+
+
+def test_what_is_said_while_a_task_starts_is_kept_for_it():
+    made = runner.Runner.__new__(runner.Runner)
+    made.brain, made.notes, made.jobs = None, ["old"], asyncio.Queue()
+    made.receive({"run": {}})
+    made.receive({"note": "저장해줘"})
+    taken = []
+    made.brain = SimpleNamespace(take_note=taken.append)
+    made.take_notes()
+    assert taken == ["저장해줘"] and not made.notes

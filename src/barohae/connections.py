@@ -20,8 +20,6 @@ MODELS_URL = {
     "gpt": "https://api.openai.com/v1/models/",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/models/",
 }
-
-
 LOGIN_S = 300
 # Models that cannot look at a screenshot and answer in text.
 NOT_FOR_THIS = re.compile(
@@ -134,7 +132,7 @@ def login(name: str) -> subprocess.Popen | GeminiSignIn:
     )  # fmt: skip
 
 
-def _end(window: subprocess.Popen | GeminiSignIn) -> None:
+def end(window: subprocess.Popen | GeminiSignIn) -> None:
     if isinstance(window, GeminiSignIn):
         window.close()
     else:
@@ -152,9 +150,9 @@ def wait_for_login(name: str, window: subprocess.Popen | GeminiSignIn) -> str:
                 if window.poll() is not None:
                     return ""
                 time.sleep(0.3)
-            _end(window)
+            end(window)
             return ""
         if closed:
             return "로그인을 마치지 못했습니다. 다시 시도해 주세요."
-    _end(window)
+    end(window)
     return "로그인 시간이 지났습니다. 다시 시도해 주세요."

@@ -12,6 +12,7 @@ import brain_host
 def _alone(tmp_path_factory, monkeypatch):
     lock = tmp_path_factory.mktemp("acting") / acting.FILE_NAME
     monkeypatch.setattr(acting, "lock_path", lambda: lock)
+    monkeypatch.setenv("BAROHAE_DATA_DIR", str(tmp_path_factory.mktemp("data")))
     typed_text.forget_all()
     yield
     typed_text.forget_all()

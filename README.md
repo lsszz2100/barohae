@@ -90,7 +90,7 @@ The pin fixes the widget where it is. Unpin it to drag it somewhere else.
 - While a task runs, screenshots go to the AI provider you chose. Speech is handled by the browser's speech recognition service.
 - Free Gemini keys may allow Google to use what is sent to improve its products.
 - API keys are encrypted with your Windows account (DPAPI), stay on this PC and are never shown again.
-- The local server listens only on `127.0.0.1` and refuses requests from other websites.
+- The local server listens only on `127.0.0.1` and refuses requests from other websites, and from anyone without a key that only your Windows account can read.
 - Task logs are off. Set `BAROHAE_LOG=1` only to track down a problem.
 
 ## Development
@@ -105,7 +105,8 @@ The pin fixes the widget where it is. Unpin it to drag it somewhere else.
 |---|---|
 | `src/barohae/ui` | The widget |
 | `src/barohae/server.py`, `tasks.py` | Local server and task handling |
-| `src/barohae/runner.py`, `pointer.py` | Carrying out tasks and showing the pointer |
+| `src/barohae/runner.py`, `planner.py`, `executor.py` | Running a task, deciding the next step, carrying it out |
+| `src/barohae/pointer.py` | The glowing arrow |
 | `src/barohae/engine` | Screen capture, planning and input |
 
 ## License

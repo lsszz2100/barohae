@@ -21,6 +21,8 @@ from .routines import Routines
 from .settings import API_VENDOR, KEY_ENV, Settings
 
 ERROR_LOG_BYTES = 200_000
+SPARING_S = 3600
+DONE = -1  # a draft that needed no AI and was carried out
 OPENING_S = 15  # what a quick command opened may take this long to show
 _LOG = r"\[\s*[\d.]+\]\s+"
 
@@ -39,10 +41,6 @@ def log_error(text: str) -> None:
 
 def _same(a: str, b: str) -> bool:
     return "".join(a.split()) == "".join(b.split())
-
-
-SPARING_S = 3600
-DONE = -1  # a draft that needed no AI and was carried out
 
 
 class Reply:
@@ -154,7 +152,7 @@ class Tasks:
         self.routines = Routines()
         self.drafted = ""  # words the user may still be adding to; the AI thinks, but nothing is carried out
         self.told_at_start: object = None
-        self.late = ""  # said while a task ran and not yet taken by it
+        self.late: list[str] = []  # said while a task ran and not yet taken by it
         self.worker: Worker | None = None
         self.spare: Worker | None = None
 
@@ -214,7 +212,7 @@ class Tasks:
         if line.startswith("[confirm] "):
             self.question = json.loads(line[10:])
         elif line.startswith("[note] "):
-            self.late = ""
+            self.late = [text for text in self.late if not _same(text, line[7:])]
             self.entry.asked += f" / {line[7:]}"
             self.reply.feed(line)
         elif line.startswith("[step] "):
@@ -250,9 +248,9 @@ class Tasks:
             self.reply.text = self.ai_error or "작업이 도중에 끊겼습니다. 다시 말씀해 주세요."
         self.running, self.stopping, self.question = False, False, None
         self._remember()
-        late, self.late = self.late, ""
-        if late:  # the task had just ended: it is a new request
-            threading.Thread(target=self.start, args=([late],), daemon=True).start()
+        late, self.late = self.late, []
+        if late:  # the task had just ended: these are new requests
+            threading.Thread(target=lambda: [self.start([text]) for text in late], daemon=True).start()
         else:
             threading.Thread(target=self._between, daemon=True).start()
 
@@ -296,7 +294,7 @@ class Tasks:
                 self.bump()
                 return self.id
             if self.running and live and self.worker:
-                self.late = texts[0]
+                self.late.append(texts[0])
                 self.worker.tell({"note": texts[0]})
                 self.bump()
                 return self.id
@@ -414,7 +412,7 @@ class Tasks:
         worker = self.worker
         if not self.running or not worker:
             return
-        self.late, self.stopping = "", True
+        self.late, self.stopping = [], True
         worker.ready.clear()
         worker.tell({"stop": True})
         if self.ais.ai:

@@ -127,15 +127,17 @@ const OWN = [
 const own = (t) => (OWN.find(([, words]) => words.test(t)) || [])[0];
 const ENDING = /(들어가|접속|실행|줘|줘요|봐|봐요|해|해라|라고|라니까|세요|까|니|냐|나요|침|멈춰|그만|중지|정지|취소|승인|거절)$/;
 const NAMES = { claude: 'Claude', gpt: 'GPT', gemini: 'Gemini' };
-let notice = '', listening = false, rec = null, speakOn = localStorage.getItem('mute') !== '1', pinned = true, running = false;
+let notice = '', listening = false, rec = null, speakOn = localStorage.getItem('mute') !== '1', pinned = false, running = false;
 let speaking = 0, ownDone = null, question = null, version = -1, shown = null, spoken = '', spokenUntil = 0;
 
-async function post(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+const KEY = new URLSearchParams(location.search).get('key') || '';
+async function call(path, more) {
+  const r = await fetch(path, { ...more, headers: { 'Content-Type': 'application/json', 'X-Barohae-Key': KEY } });
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || '실패했습니다.');
   return data;
 }
+const post = (path, body) => call(path, { method: 'POST', body: JSON.stringify(body || {}) });
 const win = (action, more) => post('/api/window', { action, ...more }).catch(() => {});
 
 function say(text) {
@@ -231,7 +233,7 @@ let last = null;
   try {
     // The server answers as soon as something changes.
     const wait = last && !last.ready ? -1 : version;
-    last = await (await fetch('/api/status?since=' + wait)).json();
+    last = await call('/api/status?since=' + wait);
     version = last.version; show(last);
     setTimeout(follow, last.ready ? 0 : 500);
   } catch (e) { $('state').textContent = '연결이 끊겼습니다'; version = -1; setTimeout(follow, 1000); }
@@ -245,7 +247,7 @@ const UNFINISHED = /(?<!라)(니까|거든)$|(그리고|그다음|그다음에|�
 const STEP = /^(.*?\S*(?:열고|열어서|켜고|켜서|띄우고|띄워서|틀고|닫고|들어가고|들어가서|접속하고|접속해서|이동하고|이동해서|실행하고|실행해서|검색하고|검색해서|클릭하고|누르고|눌러서|내리고|선택하고|입력하고|재생하고|키우고|줄이고|새로고침하고|\s(?:연|켠|띄운|닫은|누른|들어간|(?:클릭|검색|접속|실행|이동|입력|선택)한)\s*(?:다음|뒤|후)에?))(?:\s+(.*))?$/;
 const NOT_A_STEP = /^(싶|있|나서|나면|말고|는|난|오|온|갈|가면|보면|보니)/;
 const TAIL = /^(?:줘요?|주세요|주라|봐요?|봐줘|요)(?:\s+|$)/;   // the recogniser completes a word that was already used
-const CAREFUL = /(보내|전송|삭제|지워|지우|결제|구매|주문|송금|게시|업로드|발행|등록)/;
+const CAREFUL = /(보내|전송|삭제|지워|지우|결제|결재|구매|주문|송금|이체|게시|업로드|발행|등록|제출|신청|발송|답장|비우|제거|포맷|초기화|해지|탈퇴|취소)/;
 const REPEATED = /(반복|루틴|마다|계속|동안|이상)/;
 class Turn {
   // think: the words look complete, but may go on. forget: they did go on. submit: the user has finished.
@@ -328,18 +330,26 @@ class Turn {
 }
 /* end turn-taking */
 let sessions = 0, order = Promise.resolve();
+let early = '';   // carried out while the user was finishing the sentence
 const inOrder = (work) => { order = order.then(work).catch(() => {}); return order; };
 const turn = new Turn({
   asked: () => question !== null,
   show: (text) => { speaking = Date.now(); $('you').textContent = text; glance(); },
   think: (text) => {
     if (running || question !== null) return;
-    inOrder(async () => { if ((await post('/api/draft', { text })).done) { turn.took(text); turn.whole = ''; } });
+    inOrder(async () => {
+      if (!(await post('/api/draft', { text })).done) return;
+      if (norm(turn.text()).startsWith(norm(text))) { turn.took(text); turn.whole = ''; } else early = norm(text);
+    });
   },
   step: (text) => { quiet(); $('you').textContent = text; shown = ''; inOrder(() => post('/api/step', { text })); },
   forget: () => inOrder(() => post('/api/draft', { text: '' })),
   // A routine is registered with all of its words, also those already carried out.
-  submit: (text, others, whole) => inOrder(() => submit(whole && REPEATED.test(text) ? whole : text, true, others)),
+  submit: (text, others, whole) => inOrder(() => {
+    const left = early && norm(text).startsWith(early) ? Turn.rest(text, early) : text;
+    early = '';
+    return left && submit(whole && REPEATED.test(text) ? whole : left, true, left === text ? others : []);
+  }),
 });
 
 function startRec() {
@@ -438,7 +448,7 @@ function showLogin(d) {
   signedIn();
 }
 async function signedIn() {
-  saved = await (await fetch('/api/settings')).json();
+  saved = await call('/api/settings');
   draw(); result(NAMES[ai] + ' 로그인이 확인됐습니다. 바로 사용할 수 있습니다.', 'ok');
 }
 
@@ -459,7 +469,7 @@ function draw() {
   $('confirm').setAttribute('aria-checked', saved.confirm);
 }
 $('gear').onclick = async () => {
-  saved = await (await fetch('/api/settings')).json();
+  saved = await call('/api/settings');
   ai = saved.active; method = saved.ai[ai].method;
   result(''); draw(); $('panel').hidden = true; $('settings').hidden = false;
   win('settings');
