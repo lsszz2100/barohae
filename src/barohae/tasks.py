@@ -21,6 +21,7 @@ from .routines import Routines
 from .settings import API_VENDOR, KEY_ENV, Settings
 
 ERROR_LOG_BYTES = 200_000
+OPENING_S = 15  # what a quick command opened may take this long to show
 _LOG = r"\[\s*[\d.]+\]\s+"
 
 
@@ -134,6 +135,7 @@ class Tasks:
         self.warming = threading.Lock()
         self.version = 0
         self.listed = False
+        self.opened_at = -1000.0
         self.id = 0
         self.running = False
         self.stopping = False
@@ -323,6 +325,7 @@ class Tasks:
             if todo.keys:
                 self.desktop.press(todo.keys)
             else:
+                self.opened_at = time.monotonic()
                 self.desktop.launch(url=todo.url, browser=todo.browser, app=todo.app)
             self.reply.text = todo.reply
         except (OSError, RuntimeError) as exc:
@@ -335,6 +338,7 @@ class Tasks:
         job = {
             "text": text, "live": live, "seconds": time_limit(text), "confirm": self.settings.confirm,
             "display": self.desktop.target_display(), "held": held,
+            "opening": time.monotonic() - self.opened_at < OPENING_S,
         }  # fmt: skip
         if method == "api":
             key = self.settings.key(name)

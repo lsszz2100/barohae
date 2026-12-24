@@ -219,6 +219,11 @@ class Desktop:
         here = _u.MonitorFromWindow(self.target, 2)
         return handles.index(here) + 1 if here in handles else 0
 
+    def front(self) -> tuple:
+        """The window in front and its title; this changes when something has opened."""
+        hwnd = _u.GetForegroundWindow()
+        return hwnd, _text(_u.GetWindowTextW, hwnd)
+
     def launch(self, *, url: str = "", browser: str | None = None, app: str = "") -> None:
         """Open an https address in a browser, or a known app, and bring it to the front."""
         exe = app or browser or self.front_exe()

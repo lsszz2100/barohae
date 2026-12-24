@@ -201,7 +201,7 @@ let last = null;
 
 /* turn-taking */
 // Decides when the user has finished speaking. A pause for thought is not the end of the sentence.
-const PAUSE = { stop: 120, answer: 500, finished: 1500, unclear: 2300, unfinished: 3300, think: 450 };
+const PAUSE = { stop: 120, answer: 500, finished: 2000, unclear: 2800, unfinished: 4000, think: 450 };
 const UNFINISHED = /(?<!라)(니까|거든)$|(그리고|그다음|그다음에|그래서|그런데|근데|또|음+|어+|그|저|그게|하고|고|서|면|면은|는데|은데|인데|한데|던데|다가|려고|을|를|에|에서|에다|에다가|으로|로|랑|한테|의|와|과|까지|부터|이랑)$/;
 class Turn {
   // think: the words look complete, but may go on. forget: they did go on. submit: the user has finished.

@@ -1,5 +1,6 @@
 """Settings, quick commands, replies and the local server. Nothing here starts an AI or touches the screen."""
 
+import asyncio
 import base64
 import http.client
 import io
@@ -13,10 +14,11 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from barohae import apps, connections, instant, server
+from barohae import apps, connections, instant, runner, server
 from barohae.cli_ai import Session, child_env, cli_error, split_messages
 from barohae.durations import lasting, repeating, time_limit
 from barohae.elements import ITEMS, ScreenReader
+from barohae.engine.brain import Brain
 from barohae.engine.commands import Command, parse_line
 from barohae.engine.providers.anthropic import build_payload
 from barohae.engine.providers.base import Message
@@ -24,6 +26,7 @@ from barohae.engine.config import Config, ConfigError
 from barohae.memory import TOTAL_CHARS, Entry, Memory
 from barohae.settings import Settings
 from barohae.routines import Routines
+from barohae.runner import GIVING_UP, WidgetBrain
 from barohae.tasks import Reply, Tasks
 
 
@@ -544,9 +547,9 @@ console.log(JSON.stringify([
     done = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
     simple, goes_on, pause, stop, revised, more = json.loads(done.stdout)
-    assert simple == [[450, "think", "유튜브 열어줘"], [1500, "submit", "유튜브 열어줘"]]
+    assert simple == [[450, "think", "유튜브 열어줘"], [2000, "submit", "유튜브 열어줘"]]
     assert [e[1] for e in goes_on] == ["think", "forget", "think", "submit"]
-    assert goes_on[-1] == [2700, "submit", "네이버 열어줘 그리고 날씨도 검색해줘"]
+    assert goes_on[-1] == [3200, "submit", "네이버 열어줘 그리고 날씨도 검색해줘"]
     assert [e[1:] for e in pause if e[1] == "submit"] == [["submit", "메모장을 열고 안녕이라고 써줘"]]
     assert stop[0][0] <= 150
     assert [e[1] for e in revised] == ["think", "submit"]
@@ -554,8 +557,6 @@ console.log(JSON.stringify([
 
 
 def test_a_timed_task_cannot_end_early():
-    from barohae.runner import WidgetBrain
-
     brain = WidgetBrain.__new__(WidgetBrain)
     brain.cfg = SimpleNamespace(dry_run=False, early_done_threshold=0.8, max_seconds=1800)
     brain.executor, brain.feedback = SimpleNamespace(max_wait=600), []
@@ -575,3 +576,58 @@ def test_a_timed_task_cannot_end_early():
 def test_a_used_up_limit_is_explained_in_korean():
     text = cli_error("You've hit your 5-hour limit · resets 2am (Asia/Seoul)")
     assert "한도" in text and "2am" in text and "hit your" not in text
+
+
+@pytest.mark.parametrize(
+    "text, gives_up",
+    [
+        ("할 수 없습니다: 폴더를 파악할 수 없습니다", True),
+        ("폴더가 아직 열리지 않았습니다", True),
+        ("파일을 찾지 못했습니다", True),
+        ("화면이 안 보여요", True),
+        ("다운로드 폴더를 열었습니다", False),
+        ("제목은 12월 보고서입니다", False),
+    ],
+)
+def test_failure_is_recognised_in_what_the_ai_says(text, gives_up):
+    assert bool(GIVING_UP.search(text)) is gives_up
+
+
+def test_failure_is_only_said_after_a_third_look(monkeypatch):
+    said = []
+
+    async def engine_dispatch(self, cmd, *rest):
+        said.append(cmd.args.get("text", cmd.verb))
+
+    async def engine_turn(self, turn):
+        self._done_summary = None
+        for line in script[turn]:
+            await self._dispatch(parse_line(line), None, None)
+
+    monkeypatch.setattr(Brain, "_dispatch", engine_dispatch)
+    monkeypatch.setattr(Brain, "_turn", engine_turn)
+    monkeypatch.setattr(runner, "LOOK_AGAIN_S", (0.2, 0.2))
+    failed = ['say "폴더를 파악할 수 없습니다"', 'done "할 수 없습니다"']
+    script = [['open "다운로드"'], failed, failed, failed]
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain.cfg = SimpleNamespace(dry_run=False)
+    brain.ring = SimpleNamespace(newest=lambda: None, changes=0)
+    brain.feedback, brain._turn_verbs, brain._done_summary = [], set(), None
+
+    async def play():
+        for turn in range(3):
+            await brain._turn(turn)
+        assert said == ["다운로드"] and len(brain.feedback) == 2 and "3 of 3" in brain.feedback[1]
+        await brain._turn(3)
+
+    asyncio.run(play())
+    assert said[1:] == ["폴더를 파악할 수 없습니다", "할 수 없습니다"]
+
+
+def test_a_quick_open_counts_as_still_opening(tasks):
+    tasks.start(["보고서 정리해줘"])
+    assert tasks.worker.sent[-1]["run"]["opening"] is False
+    tasks.running = False
+    tasks._instant(instant.Instant("열었습니다.", app="shell:Downloads"))
+    tasks.start(["첫 번째 파일 이름 알려줘"])
+    assert tasks.worker.sent[-1]["run"]["opening"] is True

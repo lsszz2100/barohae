@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -51,11 +52,18 @@ from .rules import RULES
 
 CONFIRM_S = 600
 AFTER_ANSWER_S = 1.0
-MAX_WAIT_MS = 600
+MAX_WAIT_MS = 1500
+OPEN_S = 2.5  # longest wait for something just opened to come to the front
+LOOK_AGAIN_S = (1.5, 3.0)  # before believing that something failed: a second and a third look
+MAX_LOOKS = 6
 REPEAT_WAIT_MS = 10000
 HELD_S = 15  # a held task that never gets its go is dropped
 AGAIN = -1
 CANNOT = "할 수 없"
+GIVING_UP = re.compile(
+    r"수(?:가|는)?\s*없|못\s*(?:했|찾|열|하|봤)|(?:보이|열리|나타나|뜨|확인되|파악되)지\s*(?:는\s*)?않|안\s*(?:보|열|떴|나타)|"
+    r"실패|(?:여는|열리는|로딩)\s*중"
+)
 FPS = 8.0
 REACTION_S = 1.0
 GLANCE_S = 1.5  # how old a look taken while the user was speaking may be
@@ -86,7 +94,9 @@ class WidgetExecutor(Executor):
                 if not target["app"]:
                     result.error = "no installed app has exactly that name; press win, type the name and press return"
             if not result.error:
+                before = self.desktop.front()
                 await asyncio.to_thread(self.desktop.launch, **target)
+                await self.opened(before)
                 result.injected = True
             result.posted_t = self.clock.now()
             return result
@@ -95,6 +105,14 @@ class WidgetExecutor(Executor):
         elif cmd.verb in INPUT_VERBS:
             await asyncio.to_thread(self.desktop.focus_target)
         return await super().execute(cmd, frame)
+
+
+    async def opened(self, before: tuple) -> None:
+        """Go on as soon as the new window or page is in front."""
+        deadline = time.monotonic() + OPEN_S
+        while time.monotonic() < deadline and self.desktop.front() == before:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.2)  # time to draw
 
 
 class WidgetBrain(Brain):
@@ -106,6 +124,10 @@ class WidgetBrain(Brain):
     began = 0.0
     lasts = 0  # seconds the user wants this to go on
     repeats = False
+    acted = False  # something may still be opening because of this task or the command just before it
+    looks = 0  # extra looks since the last action
+    all_looks = 0
+    doubt = False
     last_move = 0.0
 
     def interrupt(self, reason="user input", keycode=None, at=None):
@@ -141,10 +163,43 @@ class WidgetBrain(Brain):
                 if left > 0
                 else f"Timed task: the {self.lasts} s are over. Finish with done."
             )
+        self.doubt = False
+        changes = self.ring.changes
         try:
             return await super()._turn(turn)
         finally:
             self._too_early()
+            if self.doubt:
+                await self._look_again(changes)
+
+    async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
+        """Do not let the model say that something failed before it has looked a second and a third time."""
+        if cmd.verb in ("say", "done") and (self.doubt or self._gives_up(cmd.args["text"])):
+            self.doubt = True
+            self._turn_verbs.add("wait")  # the task goes on
+            if assessment is not None:
+                assessment.cancel()
+            return
+        if cmd.verb == "open" or (cmd.verb in INPUT_VERBS and cmd.verb not in ("wait", "move")):
+            self.acted, self.looks = True, 0
+        await super()._dispatch(cmd, timing, frame, assessment, plan)
+
+    def _gives_up(self, text: str) -> bool:
+        more = self.looks < len(LOOK_AGAIN_S) and self.all_looks < MAX_LOOKS
+        return more and self.acted and not self.cfg.dry_run and bool(GIVING_UP.search(text))
+
+    async def _look_again(self, changes: int) -> None:
+        """Wait for the screen to change; it often already did while the model was writing."""
+        deadline = time.monotonic() + LOOK_AGAIN_S[min(self.looks, len(LOOK_AGAIN_S) - 1)]
+        self.looks += 1
+        self.all_looks += 1
+        while self.ring.changes == changes and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        self.feedback.append(
+            "You were about to say that it did not work. It may only have been slow, so nothing was said. This is look "
+            f"{self.looks + 1} of {len(LOOK_AGAIN_S) + 1}: if it is on screen now, go on with the task. Do not open it again."
+        )
 
     def elapsed(self) -> float:
         return time.monotonic() - self.began
@@ -335,6 +390,7 @@ class Runner:
                     return 2
             brain.note_task_id = tasks.add(job["text"], activate=True).id
             brain.plan_time(job["text"])
+            brain.acted = job.get("opening", False)
             brain.began = time.monotonic()
             self.brain = brain
             self.work = asyncio.ensure_future(brain.run(job["text"]))
