@@ -41,6 +41,9 @@ def _same(a: str, b: str) -> bool:
     return "".join(a.split()) == "".join(b.split())
 
 
+SPARING_S = 3600
+
+
 class Reply:
     """What to show and speak for a run: what the model said, its summary, or why it failed."""
 
@@ -135,7 +138,10 @@ class Tasks:
         self.warming = threading.Lock()
         self.version = 0
         self.listed = False
+        self.login: dict | None = None  # a sign-in the settings page waits for
+        self.step = ""
         self.opened_at = -1000.0
+        self.sparing_until = 0.0  # the key ran into its limit: no thinking ahead, which costs requests
         self.id = 0
         self.running = False
         self.stopping = False
@@ -179,7 +185,9 @@ class Tasks:
                 "id": self.id,
                 "running": self.running and not self.drafted,
                 "reply": "" if self.drafted else self.reply.text or self.ai_error,
+                "step": self.step if self.running else "",
                 "confirm": self.question,
+                "login": self.login,
                 "ready": self.ready(),
                 "ai": self.settings.active,
                 "pinned": self.desktop.pinned,
@@ -206,6 +214,12 @@ class Tasks:
             self.late = ""
             self.entry.asked += f" / {line[7:]}"
             self.reply.feed(line)
+        elif line.startswith("[step] "):
+            self.step = line[7:]
+        elif line.startswith("[limited]"):
+            self.sparing_until = time.monotonic() + SPARING_S
+        elif line.startswith("[why] "):
+            self.ai_error = line[6:]
         elif line.startswith("[confirm-done]"):
             self.question = None
         elif line.startswith(("[end]", "[exit]")):
@@ -244,6 +258,7 @@ class Tasks:
 
     def _begin(self, text: str) -> None:
         self.id += 1
+        self.step = ""
         self.entry, self.reply, self.ai_error, self.question = Entry(text), Reply(), "", None
 
     def _remember(self) -> None:
@@ -294,7 +309,7 @@ class Tasks:
         with self.one:
             if self.drafted and not _same(self.drafted, text):
                 self._halt()
-            if not text or self.running or not self.ready():
+            if not text or self.running or not self.ready() or time.monotonic() < self.sparing_until:
                 return 0
             if (WINDOWS and instant.pick([text], self.desktop.front_exe())[1]) or self.routines.about(text):
                 return 0  # quick enough without the AI

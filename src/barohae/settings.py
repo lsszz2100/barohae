@@ -64,6 +64,7 @@ class Settings:
         self.lock = threading.RLock()
         self.active = "claude"
         self.confirm = False
+        self.pinned = True
         self.ai = {name: {"method": "cli", "models": {}} for name in AIS}
         self.keys: dict[str, str] = {}
         self._load()
@@ -73,6 +74,7 @@ class Settings:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             self.active = saved["active"] if saved.get("active") in AIS else "claude"
             self.confirm = saved.get("confirm") is True
+            self.pinned = saved.get("pinned") is not False
             for name in AIS:
                 entry = saved.get("ai", {}).get(name, {})
                 if entry.get("method") in METHODS:
@@ -86,7 +88,9 @@ class Settings:
 
     def save(self) -> None:
         with self.lock:
-            data = {"active": self.active, "confirm": self.confirm, "ai": self.ai, "keys": self.keys}
+            data = {
+                "active": self.active, "confirm": self.confirm, "pinned": self.pinned, "ai": self.ai, "keys": self.keys,
+            }  # fmt: skip
             temp = self.path.with_suffix(".tmp")
             temp.write_text(json.dumps(data, indent=1), encoding="utf-8")
             os.replace(temp, self.path)
@@ -130,6 +134,8 @@ class Settings:
                 name: {
                     "method": self.method(name),
                     "models": {m: self.model(name, m) for m in METHODS},
+                    "chosen": {m: self.ai[name]["models"].get(m, "") for m in METHODS},
+                    "standard": {m: DEFAULT_MODEL[name, m] for m in METHODS},
                     "has_key": name in self.keys,
                 }
                 for name in AIS

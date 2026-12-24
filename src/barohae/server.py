@@ -44,6 +44,7 @@ class App:
         self.hosts = {f"{HOST}:{port}", f"localhost:{port}"}
         self.settings = Settings()
         self.desktop = Desktop()
+        self.desktop.pinned, self.desktop.keeps_top = self.settings.pinned, True
         self.tasks = Tasks(self.settings, self.desktop, f"{self.url}/v1")
         self.quit = threading.Event()
 
@@ -109,9 +110,40 @@ class App:
         self.settings.update(name, method, model, key if method == "api" else "")
         return self.options({"ai": name})
 
+    def models(self, body: dict) -> dict:
+        name, method = self._ai(body), body.get("method")
+        if method not in METHODS:
+            raise Refused("연결 방법을 선택해 주세요.")
+        key = str(body.get("key") or "").strip() or (self.settings.key(name) if method == "api" else "")
+        if method == "api" and not key:
+            return {"models": []}
+        return {"models": connections.models(name, method, key)}
+
     def login(self, body: dict) -> dict:
-        connections.login(self._ai(body))
-        return {}
+        """Open the sign-in page; once the user has signed in there, the AI is used without another click."""
+        name = self._ai(body)
+        if not connections.check_cli(name):
+            self._signed_in(name)
+            return {"done": True}
+        window = connections.login(name)
+        self.tasks.login = {"ai": name, "state": "waiting", "text": ""}
+
+        def wait() -> None:
+            problem = connections.wait_for_login(name, window)
+            if (self.tasks.login or {}).get("ai") != name:
+                return  # the user has moved on to another AI
+            if not problem:
+                self._signed_in(name)
+            self.tasks.login = {"ai": name, "state": "failed" if problem else "ok", "text": problem}
+            self.tasks.bump()
+
+        threading.Thread(target=wait, daemon=True).start()
+        return {"done": False}
+
+    def _signed_in(self, name: str) -> None:
+        saved = self.settings.ai[name]["models"].get("cli", "")
+        self.settings.update(name, "cli", saved)
+        self.options({"ai": name})
 
     def forget(self, body: dict) -> dict:
         self.settings.forget_key(self._ai(body))
@@ -125,8 +157,14 @@ class App:
             self.desktop.minimize()
         elif action in ("panel", "settings"):
             self.desktop.arrange(action)
+        elif action == "fit":
+            height = body.get("height")
+            if type(height) is int:
+                self.desktop.fit(height)
         elif action == "pin":
-            self.desktop.pin(body.get("on") is True)
+            self.settings.pinned = body.get("on") is True
+            self.settings.save()
+            self.desktop.pin(self.settings.pinned)
             self.tasks.bump()
         elif action == "show":
             if not self.show():
@@ -214,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         actions = {
             "/api/run": self.app.run, "/api/stop": self.app.stop, "/api/confirm": self.app.confirm,
-            "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login,
+            "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login, "/api/models": self.app.models,
             "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/draft": self.app.draft, "/api/window": self.app.window,
         }  # fmt: skip
         if path not in actions:

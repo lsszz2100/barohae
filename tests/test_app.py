@@ -25,6 +25,7 @@ from barohae.engine.providers.base import Message
 from barohae.engine.config import Config, ConfigError
 from barohae.memory import TOTAL_CHARS, Entry, Memory
 from barohae.settings import Settings
+from barohae.pointer import GLIDE_MAX_S, glide_point, glide_time, picture, step_text
 from barohae.routines import Routines
 from barohae.runner import GIVING_UP, WidgetBrain
 from barohae.tasks import Reply, Tasks
@@ -593,7 +594,7 @@ def test_failure_is_recognised_in_what_the_ai_says(text, gives_up):
     assert bool(GIVING_UP.search(text)) is gives_up
 
 
-def test_failure_is_only_said_after_a_third_look(monkeypatch):
+def test_failure_is_only_said_after_more_looks_and_other_ways(monkeypatch):
     said = []
 
     async def engine_dispatch(self, cmd, *rest):
@@ -608,20 +609,26 @@ def test_failure_is_only_said_after_a_third_look(monkeypatch):
     monkeypatch.setattr(Brain, "_turn", engine_turn)
     monkeypatch.setattr(runner, "LOOK_AGAIN_S", (0.2, 0.2))
     failed = ['say "폴더를 파악할 수 없습니다"', 'done "할 수 없습니다"']
-    script = [['open "다운로드"'], failed, failed, failed]
+    script = [['open "다운로드"'], failed, failed, failed, ["press win"], failed, failed, failed, failed]
     brain = WidgetBrain.__new__(WidgetBrain)
     brain.cfg = SimpleNamespace(dry_run=False)
     brain.ring = SimpleNamespace(newest=lambda: None, changes=0)
-    brain.feedback, brain._turn_verbs, brain._done_summary = [], set(), None
+    brain.feedback, brain._turn_verbs, brain._done_summary, brain.did = [], set(), None, []
+    brain._hold, brain.executor = None, SimpleNamespace(show=lambda step: None)
 
     async def play():
         for turn in range(3):
             await brain._turn(turn)
         assert said == ["다운로드"] and len(brain.feedback) == 2 and "3 of 3" in brain.feedback[1]
         await brain._turn(3)
+        assert "another way" in brain.feedback[2] and len(said) == 1
+        for turn in range(4, 8):
+            await brain._turn(turn)
+        assert said == ["다운로드", "press"] and "another way" in brain.feedback[-1]
+        await brain._turn(8)
 
     asyncio.run(play())
-    assert said[1:] == ["폴더를 파악할 수 없습니다", "할 수 없습니다"]
+    assert said[2:] == ["폴더를 파악할 수 없습니다", "할 수 없습니다"]
 
 
 def test_a_quick_open_counts_as_still_opening(tasks):
@@ -631,3 +638,178 @@ def test_a_quick_open_counts_as_still_opening(tasks):
     tasks._instant(instant.Instant("열었습니다.", app="shell:Downloads"))
     tasks.start(["첫 번째 파일 이름 알려줘"])
     assert tasks.worker.sent[-1]["run"]["opening"] is True
+
+
+def test_the_mouse_glides_and_ends_on_the_target():
+    start, end = (0.0, 0.0), (900.0, 500.0)
+    path = [glide_point(start, end, i / 20) for i in range(21)]
+    assert path[0] == start and path[-1] == end
+    assert all(b[0] >= a[0] for a, b in zip(path, path[1:], strict=False))
+    assert glide_time(2) == 0 and glide_time(300) < glide_time(900) <= GLIDE_MAX_S == glide_time(9000)
+
+
+def test_steps_are_named_without_showing_typed_text():
+    assert step_text("click", {"x": 1, "y": 2}, "저장") == "클릭: 저장"
+    assert step_text("open", {"text": "https://www.naver.com/a?b=c"}) == "여는 중: www.naver.com"
+    assert "secret" not in step_text("type", {"text": "secret"})
+    assert step_text("say", {"text": "x"}) == ""
+
+
+def test_the_work_pointer_is_drawn_on_both_sides():
+    for flip in (False, True):
+        image = picture("클릭: 저장", 0.5, flip)
+        assert image.size == (380, 130) and image.getbbox() and image.getpixel((0, 0))[3] < 10
+
+
+def test_the_widget_shows_the_current_step(tasks):
+    tasks.start(["보고서 정리해줘"])
+    tasks._line(tasks.worker, "[step] 클릭: 저장")
+    assert tasks.status()["step"] == "클릭: 저장"
+    tasks._line(tasks.worker, "[end] 0")
+    assert tasks.status()["step"] == ""
+
+
+def focus_run(last, front):
+    """What the executor does before a key when `front` is in front and the task works in window 1."""
+    calls = []
+    executor = runner.WidgetExecutor.__new__(runner.WidgetExecutor)
+    executor.desktop = SimpleNamespace(front=lambda: (front, ""), keep_front=lambda hwnd: calls.append(hwnd) or front != hwnd)
+    executor.window, executor.last = 1, last
+    asyncio.run(executor.hold_focus())
+    return calls, executor.window
+
+
+def test_a_window_that_pops_up_does_not_get_the_keys():
+    assert focus_run(("type", time.monotonic()), 2) == ([1], 1)
+    assert focus_run(("open", time.monotonic()), 2) == ([], 2)  # the task opened it
+    assert focus_run(("open", time.monotonic() - 60), 2) == ([1], 1)
+
+
+def test_a_task_that_breaks_off_is_taken_up_again(monkeypatch):
+    seen = []
+    codes = [runner.AGAIN, runner.AGAIN, 0]
+    made = runner.Runner.__new__(runner.Runner)
+    made.jobs = asyncio.Queue()
+
+    async def run(job, folder):
+        seen.append((job.get("tries", 0), job["held"]))
+        return codes[len(seen) - 1]
+
+    async def serve():
+        made.jobs.put_nowait({"text": "x", "held": True})
+        made.jobs.put_nowait(None)
+        await made.serve()
+
+    made.run, made.listen = run, lambda loop: None
+    asyncio.run(serve())
+    assert seen == [(0, True), (1, False), (2, False)]
+
+
+def test_what_only_the_user_can_do_is_said_at_once():
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain.cfg, brain.acted = SimpleNamespace(dry_run=False), True
+    assert not brain._gives_up("할 수 없습니다: 로그인이 필요합니다")
+    assert brain._gives_up("할 수 없습니다: 버튼이 보이지 않습니다")
+
+
+def test_the_api_model_list_holds_only_usable_models(monkeypatch):
+    answers = {
+        "gpt": {"data": [{"id": "gpt-old", "created": 1}, {"id": "gpt-new", "created": 2}, {"id": "gpt-realtime"}, {"id": "whisper-1"}]},
+        "claude": {"data": [{"id": "claude-haiku-5-5", "display_name": "Haiku 5.5"}]},
+        "gemini": {
+            "models": [
+                {"name": "models/gemini-x", "displayName": "X", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-embedding", "supportedGenerationMethods": ["embedContent"]},
+            ]
+        },
+    }
+    monkeypatch.setattr(connections, "_ask_vendor", lambda name, key, model: (answers[name], ""))
+    assert [m["id"] for m in connections.models("gpt", "api", "k")] == ["gpt-new", "gpt-old"]
+    assert connections.models("claude", "api", "k") == [{"id": "claude-haiku-5-5", "name": "Haiku 5.5"}]
+    assert connections.models("gemini", "api", "k") == [{"id": "gemini-x", "name": "X"}]
+
+
+def test_a_bad_key_gives_the_reason_and_is_not_saved(app, monkeypatch):
+    monkeypatch.setattr(connections, "_ask_vendor", lambda name, key, model: ({}, "API 키가 유효하지 않습니다."))
+    for path in ("/api/models", "/api/connect"):
+        answer, data = call(app, "POST", path, {"ai": "gpt", "method": "api", "key": "bad-key-value"})
+        assert answer.status == 400 and "유효하지" in json.loads(data)["error"]
+    assert not app.settings.public()["ai"]["gpt"]["has_key"]
+
+
+def test_a_finished_web_sign_in_is_used_at_once(app, monkeypatch):
+    signed_in = threading.Event()
+    monkeypatch.setattr(connections, "check_cli", lambda name: "" if signed_in.is_set() else "로그인이 필요합니다.")
+    monkeypatch.setattr(connections, "login", lambda name: SimpleNamespace(poll=lambda: None))
+    monkeypatch.setattr(connections, "kill_tree", lambda window: None)
+    monkeypatch.setattr(connections.time, "sleep", lambda s: signed_in.wait(5))
+    assert app.login({"ai": "gemini"}) == {"done": False}
+    assert app.tasks.status()["login"]["state"] == "waiting" and app.settings.active != "gemini"
+    signed_in.set()
+    for _ in range(100):
+        if app.tasks.status()["login"]["state"] == "ok":
+            break
+        threading.Event().wait(0.02)
+    assert app.tasks.status()["login"]["state"] == "ok"
+    assert app.settings.active == "gemini" and app.settings.method("gemini") == "cli"
+
+
+def gemini_turn(monkeypatch, answers):
+    """One Gemini request; `answers` maps a model to the errors it gives before it answers."""
+    from barohae.engine.providers import gemini
+
+    asked, waits, told = [], [], []
+
+    async def sse(url, **_):
+        model = url.split("/models/")[1].split(":")[0]
+        asked.append(model)
+        if answers.get(model):
+            status, body = answers[model].pop(0)
+            error = gemini.ProviderError(f"HTTP {status} from x", status=status)
+            error.body = body
+            raise error
+        yield {"candidates": [{"content": {"parts": [{"text": "done"}]}}]}
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    async def play():
+        provider = gemini.GeminiProvider("gemini-3.1-flash-lite", "k", "https://x")
+        provider.notice = told.append
+        return "".join([t async for t in provider.stream([])])
+
+    monkeypatch.setattr(gemini, "sse_json", sse)
+    monkeypatch.setattr(gemini.asyncio, "sleep", sleep)
+    monkeypatch.setattr(gemini, "blocked", {})
+    return play, asked, waits, told
+
+
+def test_a_free_gemini_key_goes_on_with_another_model(monkeypatch):
+    minute = '{"quotaId": "PerMinutePerProjectPerModel-FreeTier", "retryDelay": "30s"}'
+    play, asked, waits, told = gemini_turn(monkeypatch, {"gemini-3.1-flash-lite": [(429, minute)]})
+    assert asyncio.run(play()) == "done"
+    assert asked == ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"] and not waits and told
+
+
+def test_a_paid_gemini_key_waits_and_keeps_its_model(monkeypatch):
+    play, asked, waits, _ = gemini_turn(monkeypatch, {"gemini-3.1-flash-lite": [(429, '{"retryDelay": "7s"}')]})
+    assert asyncio.run(play()) == "done"
+    assert asked == ["gemini-3.1-flash-lite"] * 2 and 7 < waits[0] < 8
+
+
+def test_a_used_up_free_day_is_said_plainly(monkeypatch):
+    from barohae.engine.providers import gemini
+
+    day = '{"quotaId": "PerDayPerProjectPerModel-FreeTier"}'
+    answers = {m: [(404, "") if m == "gemini-3.5-flash-lite" else (429, day)] for m in gemini.FREE_MODELS}
+    play, asked, waits, _ = gemini_turn(monkeypatch, answers)
+    with pytest.raises(gemini.ProviderError) as error:
+        asyncio.run(play())
+    assert sorted(asked) == sorted(gemini.FREE_MODELS) and not waits
+    assert "한도" in runner.api_error(f"HTTP {error.value.status} from x")
+
+
+def test_pinning_is_kept_for_the_next_start(app):
+    call(app, "POST", "/api/window", {"action": "pin", "on": False})
+    assert not app.desktop.pinned and not app.tasks.status()["pinned"]
+    assert not type(app.settings)(app.settings.path).pinned

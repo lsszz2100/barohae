@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
-from .cli_ai import NO_WINDOW, child_env, cli_error, find_program, gemini_home
+from .cli_ai import NO_WINDOW, child_env, cli_error, find_program, gemini_home, kill_tree, list_models
 from .paths import work_dir
+from .settings import MODEL_NAME
 
 LOGIN = {"claude": ["auth", "login"], "gpt": ["login"], "gemini": ["--skip-trust"]}
 MODELS_URL = {
@@ -17,6 +20,15 @@ MODELS_URL = {
     "gpt": "https://api.openai.com/v1/models/",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/models/",
 }
+
+
+LOGIN_S = 300
+# Models that cannot look at a screenshot and answer in text.
+NOT_FOR_THIS = re.compile(
+    r"embed|tts|audio|realtime|live|image|imagen|veo|whisper|transcri|moderation|dall|sora|instruct|babbage|davinci|"
+    r"gpt-3|aqa|gemma|search|robotics|native|lyria",
+    re.I,
+)
 
 
 def _headers(name: str, key: str) -> dict[str, str]:
@@ -32,25 +44,55 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def check_key(name: str, key: str, model: str) -> str:
-    """Ask the vendor about the model with this key. Returns "" when both are good, else the reason."""
+def _ask_vendor(name: str, key: str, model: str) -> tuple[dict, str]:
+    """Look up one model, or all of them when `model` is empty. Returns the answer and what went wrong."""
     if not key.isascii() or any(c.isspace() for c in key):
-        return "API 키 형식이 올바르지 않습니다."
-    request = urllib.request.Request(MODELS_URL[name] + model, headers=_headers(name, key))
+        return {}, "API 키 형식이 올바르지 않습니다."
+    more = {"claude": "?limit=1000", "gemini": "?pageSize=1000"}.get(name, "")
+    url = MODELS_URL[name] + model if model else MODELS_URL[name].rstrip("/") + more
+    request = urllib.request.Request(url, headers=_headers(name, key))
     try:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=12) as reply:
-            json.load(reply)
-        return ""
+            return json.load(reply), ""
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return f"키는 확인됐지만 '{model}' 모델을 쓸 수 없습니다."
+            return {}, f"키는 확인됐지만 '{model}' 모델을 쓸 수 없습니다."
         if exc.code in (400, 401, 403):
-            return "API 키가 유효하지 않습니다."
+            return {}, "API 키가 유효하지 않습니다."
         if exc.code == 429:
-            return "사용 한도를 넘었습니다. 잠시 후 다시 시도해 주세요."
-        return f"확인하지 못했습니다. (HTTP {exc.code})"
+            return {}, "사용 한도를 넘었습니다. 잠시 후 다시 시도해 주세요."
+        return {}, f"확인하지 못했습니다. (HTTP {exc.code})"
     except (OSError, ValueError):
-        return "인터넷 연결을 확인해 주세요."
+        return {}, "인터넷 연결을 확인해 주세요."
+
+
+def check_key(name: str, key: str, model: str) -> str:
+    """Returns "" when the vendor accepts this key for this model, else the reason."""
+    return _ask_vendor(name, key, model)[1]
+
+
+def models(name: str, method: str, key: str = "") -> list[dict]:
+    """The models to choose from, fetched from the vendor: [{"id", "name"}]. Raises RuntimeError with the reason."""
+    if method == "cli":
+        if problem := check_cli(name):
+            raise RuntimeError(problem)
+        found = list_models(name)
+    else:
+        answer, problem = _ask_vendor(name, key, "")
+        if problem:
+            raise RuntimeError(problem)
+        listed = answer.get("models" if name == "gemini" else "data") or []
+        if name == "gemini":
+            listed = [
+                {"id": m["name"].removeprefix("models/"), "display_name": m.get("displayName")}
+                for m in listed
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+            ]
+        elif name == "gpt":
+            listed = sorted(listed, key=lambda m: m.get("created", 0), reverse=True)
+            listed = [m for m in listed if re.match(r"gpt-|o\d|chatgpt", m["id"])]
+        found = [{"id": m["id"], "name": m.get("display_name")} for m in listed if not NOT_FOR_THIS.search(m["id"])]
+    return [{"id": m["id"], "name": m["name"] or m["id"]} for m in found if MODEL_NAME.match(m["id"])]
 
 
 def check_cli(name: str) -> str:
@@ -78,11 +120,27 @@ def check_cli(name: str) -> str:
     return cli_error("not logged in")
 
 
-def login(name: str) -> None:
+def login(name: str) -> subprocess.Popen:
     """Open the program's own sign-in, which continues in the browser."""
     if sys.platform != "win32":
         raise RuntimeError("Windows에서만 로그인할 수 있습니다.")
-    subprocess.Popen(
+    return subprocess.Popen(
         [find_program(name), *LOGIN[name]], cwd=work_dir(), env=child_env(name),
         creationflags=subprocess.CREATE_NEW_CONSOLE,
     )  # fmt: skip
+
+
+def wait_for_login(name: str, window: subprocess.Popen) -> str:
+    """Wait until the user has signed in in the browser. Returns "" then, else what went wrong."""
+    deadline = time.monotonic() + LOGIN_S
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        closed = window.poll() is not None
+        if not check_cli(name):
+            if not closed:
+                kill_tree(window)  # Gemini's window would stay open as a chat
+            return ""
+        if closed:
+            return "로그인을 마치지 못했습니다. 다시 시도해 주세요."
+    kill_tree(window)
+    return "로그인 시간이 지났습니다. 다시 시도해 주세요."

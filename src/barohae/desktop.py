@@ -16,11 +16,14 @@ import time
 WIDGET_TITLE = "바로해 Barohae"
 SIZES = {"panel": (320, 138), "settings": (320, 392)}  # at 100 % scaling
 MARGIN = 10
+TALLEST = 0.75  # of the screen
+GROW, SHRINK = 150, 700  # pixels a second: a line of text about every 0.12 s
 CORNER = 36
 WINDOWS = sys.platform == "win32"
 
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x1, 0x2, 0x10, 0x40
+SWP_NOZORDER = 0x0004
 WM_CLOSE, SW_MINIMIZE, SW_RESTORE, VK_LBUTTON = 0x10, 6, 9, 0x01
 _SHELL = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "XamlExplorerHostIslandWindow"}
 
@@ -148,15 +151,22 @@ class Desktop:
         self.target = None  # the last window in front that is not the widget
         self.widget = None
         self.pinned = True
+        self.keeps_top = False  # only the program that owns the widget looks after its place
         self.view = "panel"
         self.sizing = threading.Lock()
+        self.height = SIZES["panel"][1]  # wanted height of the panel
+        self.growing = False
         if WINDOWS:
             _u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
             threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self) -> None:
+        before = None
         while True:
             hwnd = _u.GetForegroundWindow()
+            if hwnd != before and self.keeps_top and self.pinned and self.widget and hwnd != self.widget:
+                self.pin(True)  # another window that stays on top may have covered it
+            before = hwnd
             if hwnd and hwnd != self.target and _text(_u.GetClassNameW, hwnd) not in _SHELL:
                 if _text(_u.GetWindowTextW, hwnd) == WIDGET_TITLE:
                     self.widget = hwnd
@@ -224,6 +234,15 @@ class Desktop:
         hwnd = _u.GetForegroundWindow()
         return hwnd, _text(_u.GetWindowTextW, hwnd)
 
+    def keep_front(self, hwnd) -> bool:
+        """Bring the window the task works in back when something unrelated came up over it."""
+        front = _u.GetForegroundWindow()
+        if not hwnd or front == hwnd or not _u.IsWindow(hwnd) or _exe(front) == _exe(hwnd):
+            return False  # nothing to do, or a dialog of the same app
+        if _text(_u.GetClassNameW, front) in _SHELL:
+            return False  # the Start menu or the taskbar, opened on purpose
+        return self._focus(hwnd)
+
     def launch(self, *, url: str = "", browser: str | None = None, app: str = "") -> None:
         """Open an https address in a browser, or a known app, and bring it to the front."""
         exe = app or browser or self.front_exe()
@@ -285,6 +304,7 @@ class Desktop:
                 return False
             width, height = SIZES["panel"]
             self.view = "panel"
+            self.height = SIZES["panel"][1]
             subprocess.Popen([path, f"--app={url}", f"--window-size={width},{height}"])
             deadline = time.monotonic() + 15
             while not self.find_widget():
@@ -310,6 +330,8 @@ class Desktop:
         self._hide_frame(hwnd)
         scale = (_u.GetDpiForWindow(hwnd) or 96) / 96
         width, height = (round(v * scale) for v in SIZES[view])
+        if view == "panel":
+            height = self._room(hwnd, scale)
         level = HWND_TOPMOST if self.pinned else HWND_NOTOPMOST
         for _ in range(3):  # the browser may answer with a slightly different size
             outer, page = _rect(hwnd), _page(hwnd)
@@ -326,6 +348,49 @@ class Desktop:
             if (page.right - page.left, page.bottom - page.top) == (width, height):
                 break
         self._cut(hwnd, round(CORNER * scale))
+
+    def _room(self, hwnd, scale: float) -> int:
+        """The panel's wanted height in screen pixels, as far as it fits below its place."""
+        area = _monitor(_u.MonitorFromWindow(hwnd, 2)).rcWork
+        below = area.bottom - _page(hwnd).top - round(MARGIN * scale)
+        most = min(below, round((area.bottom - area.top) * TALLEST))
+        return max(round(SIZES["panel"][1] * scale), min(round(self.height * scale), most))
+
+    def fit(self, height: int) -> None:
+        """Let the panel grow or shrink smoothly to this height; a newer wish replaces the running one."""
+        self.height = max(SIZES["panel"][1], min(height, 4000))
+        with self.sizing:
+            if self.growing or not WINDOWS or self.view != "panel" or not self.find_widget():
+                return
+            self.growing = True
+        threading.Thread(target=self._grow, daemon=True).start()
+
+    def _grow(self) -> None:
+        then = time.monotonic()
+        exact = None
+        while True:
+            time.sleep(0.012)
+            now = time.monotonic()
+            with self.sizing:
+                hwnd = self.find_widget()
+                if not hwnd or self.view != "panel":
+                    self.growing = False
+                    return
+                scale = (_u.GetDpiForWindow(hwnd) or 96) / 96
+                outer, page, goal = _rect(hwnd), _page(hwnd), self._room(hwnd, scale)
+                shown = page.bottom - page.top
+                exact = shown if exact is None else exact
+                if round(exact) == goal and shown == goal:
+                    self._cut(hwnd, round(CORNER * scale))
+                    self.growing = False
+                    return
+                change = (GROW if goal > exact else SHRINK) * scale * (now - then)
+                exact = min(goal, exact + change) if goal > exact else max(goal, exact - change)
+                extra = (outer.bottom - outer.top) - shown
+                flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                _u.SetWindowPos(hwnd, None, 0, 0, outer.right - outer.left, round(exact) + extra, flags)
+                self._cut(hwnd, round(CORNER * scale))
+            then = now
 
     def _hide_frame(self, hwnd) -> None:
         """Windows draws a border and a shadow for the whole window, also where it is cut away."""

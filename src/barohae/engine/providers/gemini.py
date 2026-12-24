@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
@@ -68,6 +70,22 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
     return payload["generationConfig"].pop("thinkingConfig", None) is not None
 
 
+# Free keys have a separate quota for each model, so another one can go on at once.
+FREE_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash")
+DAY_BLOCK_S = 3600.0  # ask again after an hour; the daily quota starts anew at midnight Pacific time
+MINUTE_S = 60.0
+blocked: dict[str, float] = {}  # model -> when it may be asked again
+
+
+def quota(exc: ProviderError) -> tuple[bool, float]:
+    """From a 429 answer: whether the key is a free one, and for how long the model is blocked."""
+    free = "FreeTier" in exc.body or "free_tier" in exc.body
+    if "PerDay" in exc.body or re.search(r"limit: 0\b", exc.body):
+        return free, DAY_BLOCK_S
+    wait = re.search(r'"retryDelay":\s*"([\d.]+)s"', exc.body) or re.search(r"retry in ([\d.]+)s", exc.body)
+    return free, min(float(wait[1]) + 0.5, MINUTE_S) if wait else exc.retry_after or 5.0
+
+
 class GeminiProvider:
     supports_images = True
     supports_audio_in = True
@@ -80,6 +98,31 @@ class GeminiProvider:
         self.base_url = base_url
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
         self.timing = StreamTiming()
+        self.notice = lambda text: None  # tells the user why it takes longer
+
+    def _use(self, model: str) -> None:
+        self.model = model
+        self.name = f"gemini:{model}"
+        self.thinking = default_thinking(model)
+
+    async def _after_limit(self, exc: ProviderError) -> bool:
+        """Go on with another free model, or wait when the limit ends within a minute. False: nothing helps now."""
+        free, wait = quota(exc)
+        now = time.monotonic()
+        blocked[self.model] = now + wait
+        choices = [self.model, *(m for m in FREE_MODELS if m != self.model)] if free else [self.model]
+        model = min(choices, key=lambda m: blocked.get(m, 0.0))
+        wait = blocked.get(model, 0.0) - now
+        if wait > MINUTE_S:
+            return False
+        if wait > 0:
+            self.notice(f"사용 한도 때문에 {wait:.0f}초 기다리는 중…")
+            await asyncio.sleep(wait)
+        elif model != self.model:
+            self.notice(f"한도가 차서 {model} 모델로 이어서 하는 중…")
+        if model != self.model:
+            self._use(model)
+        return True
 
     async def stream(
         self,
@@ -91,13 +134,14 @@ class GeminiProvider:
     ) -> AsyncIterator[str]:
         if not self._key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
-        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
         payload = build_payload(messages, images, max_tokens, self.thinking)
         retried = False
+        limits = 0
         while True:
             yielded = False
+            url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
             try:
                 async for ev in sse_json(
                     url,
@@ -127,6 +171,14 @@ class GeminiProvider:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
             except ProviderError as exc:
+                if exc.status == 404 and limits and not yielded:
+                    exc.body = "free_tier limit: 0"  # this key does not have the other model
+                    exc.status = 429
+                if exc.status == 429 and not yielded and limits < 5 and await self._after_limit(exc):
+                    limits += 1
+                    payload = build_payload(messages, images, max_tokens, self.thinking)
+                    self.timing = StreamTiming()
+                    continue
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True
                     self.timing = StreamTiming()

@@ -128,11 +128,13 @@ async def sse_json(
             text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
             if resp.status_code == 404 and model_spec:
                 text += model_not_found_hint(model_spec)
-            raise ProviderError(
+            error = ProviderError(
                 text,
                 status=resp.status_code,
                 retry_after=parse_retry_after(resp.headers.get("retry-after")),
             )
+            error.body = body.decode("utf-8", "replace")
+            raise error
         pending: list[str] = []
         async for data in _sse_data(resp):
             if data is None:

@@ -43,6 +43,7 @@ class ProviderError(RuntimeError):
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
         self.status = status
         self.retry_after = retry_after
+        self.body = ""  # the full answer, for the adapter only; never logged
 
 
 BLIP_STATUS = frozenset({429, 500, 502, 503, 504})

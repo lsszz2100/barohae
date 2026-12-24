@@ -21,7 +21,7 @@
   :focus-visible { outline: 2px solid var(--a); outline-offset: 2px; }
   .icon { width: 23px; height: 23px; border-radius: 7px; flex: none; display: grid; place-items: center; color: var(--soft); transition: .15s; }
   .icon:hover { background: #ffffff1a; color: var(--text); }
-  .icon.on { color: var(--c); }
+  .icon.on { color: var(--c); background: #5ee7df26; }
   svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
   #orb { position: relative; width: 34px; height: 34px; border-radius: 50%; flex: none; display: grid; place-items: center; }
@@ -38,7 +38,7 @@
 
   #name { font-weight: 700; letter-spacing: -.2px; line-height: 1.2; }
   #state { color: var(--soft); font-size: 11px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #talk { flex: 1; overflow-y: auto; overflow-wrap: anywhere; scrollbar-width: none; }
+  #talk { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; scrollbar-width: none; }
   #you { color: var(--soft); font-size: 11px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #reply { font-size: 13px; line-height: 1.35; font-weight: 600; letter-spacing: -.2px; }
   .pill { display: flex; align-items: center; gap: 6px; height: 30px; flex: none; padding: 0 4px 0 11px; border-radius: 15px; background: var(--glass); box-shadow: inset 0 0 0 1px var(--line); }
@@ -58,6 +58,8 @@
   .seg button { flex: 1; height: 26px; border-radius: 10px; color: var(--soft); }
   .seg button[aria-pressed=true] { background: #ffffff22; color: var(--text); font-weight: 600; }
   .seg .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--c); margin-left: 5px; vertical-align: 2px; }
+  .pill select { flex: 1; min-width: 0; height: 28px; background: none; outline: none; }
+  .pill select option { background: #171c33; color: #eef1ff; }
   label.field { display: block; font-size: 11.5px; color: var(--soft); }
   label.field .pill { margin-top: 3px; font-size: 13px; color: var(--text); }
   #hint { font-size: 11.5px; color: var(--soft); min-height: 48px; }
@@ -99,9 +101,9 @@
   <div class="seg" id="methods"><button data-method="cli">웹 로그인 (CLI)</button><button data-method="api">API 키</button></div>
   <div id="hint"></div>
   <label class="field" id="keyRow">API 키<div class="pill"><input id="key" type="password" autocomplete="off" spellcheck="false"><button class="btn" id="forget" type="button">삭제</button></div></label>
-  <label class="field">모델<div class="pill"><input id="model" autocomplete="off" spellcheck="false" placeholder="기본값"></div></label>
+  <label class="field">모델<div class="pill"><select id="model"></select></div></label>
   <div id="result" role="status"></div>
-  <div class="bar"><button class="btn" id="login">로그인 창 열기</button><span class="grow"></span><button class="btn main" id="use">확인하고 사용</button></div>
+  <div class="bar"><button class="btn" id="login">웹에서 로그인</button><span class="grow"></span><button class="btn main" id="use">확인하고 사용</button></div>
   <button class="switch" id="confirm" role="switch" aria-checked="false">보내기·삭제 전에 물어보기<i></i></button>
 </main>
 <script>
@@ -113,7 +115,7 @@ const YES = /^(어|응|네|예|그래|그냥|빨리)*(승인|허락|허용)(해|
 const NO = /^(어|응|아니|야)*(거절|거절해|취소|취소해|아니|아니야|안돼|하지마|승인안해)$/;
 const ENDING = /(줘|줘요|봐|봐요|해|해라|라고|라니까|세요|까|니|냐|나요|침|멈춰|그만|중지|정지|취소|승인|거절)$/;
 const NAMES = { claude: 'Claude', gpt: 'GPT', gemini: 'Gemini' };
-let listening = false, rec = null, speakOn = localStorage.getItem('mute') !== '1', pinned = true, running = false;
+let notice = '', listening = false, rec = null, speakOn = localStorage.getItem('mute') !== '1', pinned = true, running = false;
 let question = null, version = -1, shown = null, spoken = '', spokenUntil = 0;
 
 async function post(path, body) {
@@ -174,7 +176,7 @@ async function answer(ok) {
 async function stop() { quiet(); await post('/api/stop'); }
 
 function show(d) {
-  running = d.running; pinned = d.pinned;
+  running = d.running; pinned = d.pinned; showLogin(d);
   const key = d.id + '|' + d.reply;
   if (shown === null) shown = key;             // do not read out an old reply
   else if (d.reply && key !== shown) { shown = key; say(d.reply); }
@@ -184,10 +186,19 @@ function show(d) {
     say('이 동작을 승인할까요?');
   } else if (!q) { question = null; $('ask').hidden = true; }
   $('pin').classList.toggle('on', pinned); $('pin').setAttribute('aria-pressed', pinned);
+  $('pin').title = pinned ? '항상 위에 고정됨 (누르면 풀림)' : '항상 위에 고정';
   $('stop').hidden = !running;
-  $('state').textContent = NAMES[d.ai] + ' · ' + (q ? '승인 대기' : running ? '작업 중' : !d.ready ? '준비 중' : listening ? '듣는 중' : '대기 중');
+  $('state').textContent = notice || NAMES[d.ai] + ' · ' + (q ? '승인 대기' : running ? d.step || '작업 중' : !d.ready ? '준비 중' : listening ? '듣는 중' : '대기 중');
   $('panel').className = q ? 'asking' : running ? 'running' : listening ? 'listening' : '';
 }
+// The window grows downwards with a long answer, and shrinks again with the next short one.
+const SMALL = 138, AROUND_TALK = 94;
+let height = SMALL;
+new ResizeObserver(() => {
+  if ($('panel').hidden) return;
+  const need = Math.max(SMALL, Math.ceil(AROUND_TALK + $('you').offsetHeight + $('reply').offsetHeight + 2));
+  if (need !== height) { height = need; $('talk').scrollTop = 0; win('fit', { height }); }
+}).observe($('reply'));
 let last = null;
 (async function follow() {
   try {
@@ -286,7 +297,13 @@ $('orb').onclick = () => setMic(!listening);
 const showVoice = () => { $('voice').classList.toggle('on', speakOn); $('voice').setAttribute('aria-pressed', speakOn); };
 $('voice').onclick = () => { speakOn = !speakOn; localStorage.setItem('mute', speakOn ? '0' : '1'); if (!speakOn) quiet(); showVoice(); };
 showVoice();
-$('pin').onclick = () => win('pin', { on: !pinned });
+$('pin').onclick = () => {
+  pinned = !pinned;
+  notice = pinned ? '항상 위에 고정했습니다' : '고정을 풀었습니다';
+  setTimeout(() => { notice = ''; if (last) show(last); }, 2500);
+  if (last) show({ ...last, pinned });
+  win('pin', { on: pinned });
+};
 $('mini').onclick = () => win('minimize');
 $('quit').onclick = () => win('quit');
 $('stop').onclick = stop;
@@ -303,9 +320,50 @@ let saved = null, ai = 'claude', method = 'cli';
 const HINT = {
   claude: { cli: 'PC에 설치된 Claude Code의 로그인을 사용합니다.', api: 'console.anthropic.com에서 만든 키를 사용합니다.' },
   gpt: { cli: 'PC에 설치된 Codex의 ChatGPT 로그인을 사용합니다.', api: 'platform.openai.com에서 만든 키를 사용합니다.' },
-  gemini: { cli: 'Gemini CLI의 Google 로그인을 사용합니다. 창에서 로그인을 마친 뒤 닫아 주세요.', api: 'aistudio.google.com에서 만든 키를 사용합니다.' },
+  gemini: { cli: 'Gemini CLI의 Google 로그인을 사용합니다. 로그인하면 자동으로 연결됩니다.', api: 'aistudio.google.com의 무료 키도 됩니다. 무료 키는 Google이 화면 내용을 학습에 쓸 수 있습니다.' },
 };
 function result(text, kind) { $('result').textContent = text; $('result').className = kind || ''; }
+// The vendor's own list; the choice stays usable while it loads or when it cannot be loaded.
+const lists = {};
+let asked = 0;
+function showModels(list, note) {
+  const entry = saved.ai[ai], chosen = entry.chosen[method] || '', base = entry.models[method];
+  const standard = entry.standard[method];
+  const items = [['', '기본' + (standard ? ' (' + standard + ')' : '') + (note || '')], ...list.map((m) => [m.id, m.name === m.id ? m.id : m.name + ' · ' + m.id])];
+  if (chosen && !list.some((m) => m.id === chosen)) items.push([base, base]);
+  $('model').replaceChildren(...items.map(([value, text]) => Object.assign(document.createElement('option'), { value, textContent: text })));
+  $('model').value = chosen;
+}
+async function loadModels(key) {
+  const number = ++asked, id = ai + '|' + method;
+  if (lists[id] && !key) return showModels(lists[id]);
+  const wanted = method === 'cli' || key || saved.ai[ai].has_key;
+  showModels([], wanted ? ' · 목록 받는 중…' : '');
+  if (!wanted) return;
+  try {
+    const { models } = await post('/api/models', { ai, method, key: key || '' });
+    if (number !== asked) return;
+    lists[id] = models; showModels(models);
+    if (key) result('키가 확인됐습니다. 모델 ' + models.length + '개 중에서 고르고 아래 버튼을 눌러 주세요.', 'ok');
+  } catch (e) { if (number === asked) { showModels([]); if (key || method === 'cli') result(e.message, 'bad'); } }
+}
+let typing = null;
+$('key').oninput = () => { clearTimeout(typing); const key = $('key').value.trim(); if (key.length >= 20) { result('키를 확인하는 중입니다…'); typing = setTimeout(() => loadModels(key), 500); } };
+let signIn = '';
+function showLogin(d) {
+  const now = d.login ? d.login.ai + d.login.state : '';
+  if (now === signIn) return;
+  signIn = now;
+  if (!d.login || d.login.state === 'waiting' || $('settings').hidden) return;
+  if (d.login.state === 'failed') return result(d.login.text, 'bad');
+  ai = d.login.ai; method = 'cli'; delete lists[ai + '|cli'];
+  signedIn();
+}
+async function signedIn() {
+  saved = await (await fetch('/api/settings')).json();
+  draw(); result(NAMES[ai] + ' 로그인이 확인됐습니다. 바로 사용할 수 있습니다.', 'ok');
+}
+
 function draw() {
   document.querySelectorAll('#ais button').forEach((b) => {
     b.setAttribute('aria-pressed', b.dataset.ai === ai);
@@ -318,7 +376,7 @@ function draw() {
   $('keyRow').style.visibility = method === 'api' ? 'visible' : 'hidden';
   $('key').value = ''; $('key').placeholder = entry.has_key ? '저장됨 · 바꾸려면 새 키 입력' : '키 붙여넣기';
   $('forget').hidden = !entry.has_key;
-  $('model').value = entry.models[method];
+  loadModels();
   $('login').style.visibility = method === 'cli' ? 'visible' : 'hidden';
   $('confirm').setAttribute('aria-checked', saved.confirm);
 }
@@ -338,10 +396,10 @@ async function busy(button, work) {
 }
 $('use').onclick = () => busy($('use'), async () => {
   result('확인하는 중입니다…');
-  saved = await post('/api/connect', { ai, method, model: $('model').value.trim(), key: $('key').value.trim() });
+  saved = await post('/api/connect', { ai, method, model: $('model').value, key: $('key').value.trim() });
   draw(); result('확인됐습니다. ' + NAMES[ai] + '를 사용합니다.', 'ok');
 });
-$('login').onclick = () => busy($('login'), async () => { await post('/api/login', { ai }); result("로그인을 마친 뒤 '확인하고 사용'을 눌러 주세요."); });
+$('login').onclick = () => busy($('login'), async () => { result('웹 로그인 창을 여는 중입니다…'); const r = await post('/api/login', { ai }); if (r.done) return signedIn(); result('브라우저에서 로그인해 주세요. 끝나면 자동으로 연결됩니다.'); });
 $('forget').onclick = () => busy($('forget'), async () => { saved = await post('/api/forget', { ai }); method = 'cli'; draw(); result('저장된 키를 지웠습니다.', 'ok'); });
 $('confirm').onclick = () => busy($('confirm'), async () => { saved = await post('/api/options', { confirm: !saved.confirm }); draw(); });
 </script>

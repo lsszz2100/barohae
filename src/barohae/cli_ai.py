@@ -599,6 +599,32 @@ class Gemini(RpcAI):
         return "".join(text)
 
 
+def list_models(name: str) -> list[dict]:
+    """The models this sign-in may use: [{"id", "name"}]."""
+    if name == "claude":
+        session = ClaudeSession("sonnet")
+        try:
+            session.send({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}})
+            deadline = time.monotonic() + 25
+            while (event := session.receive(deadline)).get("type") != "control_response":
+                pass
+            found = ((event.get("response") or {}).get("response") or {}).get("models") or []
+            return [{"id": m["value"], "name": m.get("displayName")} for m in found if m.get("value") != "default"]
+        finally:
+            session.close()
+    ai = KINDS[name]("", Memory())
+    process = ai.start()
+    try:
+        if name == "gpt":
+            found = process.request("model/list", {}, 20).get("data") or []
+            return [{"id": m["id"], "name": m.get("displayName")} for m in found]
+        opened = process.request("session/new", {"cwd": str(work_dir()), "mcpServers": []}, 40)
+        found = (opened.get("models") or {}).get("availableModels") or []
+        return [{"id": m["modelId"], "name": m.get("name")} for m in found]
+    finally:
+        process.close()
+
+
 KINDS = {"claude": Claude, "gpt": Codex, "gemini": Gemini}
 
 
