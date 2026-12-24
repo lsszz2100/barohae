@@ -4,6 +4,8 @@ import base64
 import http.client
 import io
 import json
+import shutil
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -11,16 +13,18 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from barohae import connections, instant, server
-from barohae.cli_ai import Session, child_env, split_messages
-from barohae.elements import ITEMS
+from barohae import apps, connections, instant, server
+from barohae.cli_ai import Session, child_env, cli_error, split_messages
+from barohae.durations import lasting, repeating, time_limit
+from barohae.elements import ITEMS, ScreenReader
 from barohae.engine.commands import Command, parse_line
 from barohae.engine.providers.anthropic import build_payload
 from barohae.engine.providers.base import Message
 from barohae.engine.config import Config, ConfigError
 from barohae.memory import TOTAL_CHARS, Entry, Memory
 from barohae.settings import Settings
-from barohae.tasks import Reply, Tasks, task_seconds
+from barohae.routines import Routines
+from barohae.tasks import Reply, Tasks
 
 
 @pytest.fixture
@@ -84,7 +88,7 @@ def test_signed_in_programs_do_not_get_api_keys(monkeypatch):
     [("메모장 열어줘", 1800), ("40분 동안 정리해줘", 2700), ("2시간 동안 해줘", 7500), ("90시간 해줘", 28800)],
 )
 def test_long_requests_get_long_limits(text, limit):
-    assert task_seconds(text) == limit
+    assert time_limit(text) == limit
 
 
 @pytest.mark.parametrize(
@@ -129,7 +133,7 @@ def test_reply_prefers_what_the_model_said_last():
 def test_reply_explains_failures():
     end = "[  9.0] result: error after 1 turn(s), 0 command(s) [ProviderError: x]"
     assert feed(end, error="로그인이 필요합니다.").text == "로그인이 필요합니다."
-    assert "끝내지 못했습니다" in feed(end).text
+    assert "하지 못했습니다" in feed(end).text
     assert feed("[  9.0] result: stopped after 1 turn(s), 0 command(s)").text == "멈췄습니다."
 
 
@@ -365,3 +369,209 @@ def test_messages_are_split_for_the_programs():
 def test_the_fixed_part_of_an_anthropic_request_is_cached():
     payload = build_payload("m", [Message("system", "rules"), Message("user", "hi")], [], 10)
     assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize(
+    "text, seconds",
+    [
+        ("유튜브 영상 30초 이상 틀어놔", 30),
+        ("이 화면을 10분 동안 스크롤해줘", 600),
+        ("한 시간 반 동안 새로고침해줘", 5400),
+        ("삼십초만 기다렸다가 닫아줘", 30),
+        ("1분 30초 동안 클릭해줘", 90),
+        ("십오 분 넘게 계속해줘", 900),
+        ("10초 간격으로 5분 동안 눌러줘", 300),
+        ("5분 정도 계속 내려줘", 300),
+        ("5분 뒤에 알려줘", 0),
+        ("5분 이상 된 파일 정리해줘", 0),
+        ("10분짜리 영상 찾아줘", 0),
+        ("이분한테 답장해줘", 0),
+    ],
+)
+def test_how_long_a_request_must_go_on(text, seconds):
+    assert lasting(text) == seconds
+
+
+def test_repeated_work_is_recognised():
+    assert repeating("이 버튼 열 번 눌러줘") and repeating("계속 새로고침해줘") and repeating("3회 반복해줘")
+    assert not repeating("두 번째 영상 틀어줘") and not repeating("네이버 열어줘")
+
+
+@pytest.mark.parametrize(
+    "said, name, task",
+    [
+        ("메일 열고 새 메일 확인하는 거 아침 루틴으로 등록해줘", "아침", "메일 열고 새 메일 확인하는 거"),
+        ("방금 한 거 뉴스 루틴으로 저장해줘", "뉴스", "네이버 뉴스 열고 제목 읽어줘"),
+        ("이거 반복 작업으로 등록해줘", "네이버 뉴스 열고 제목 읽어줘", "네이버 뉴스 열고 제목 읽어줘"),
+        ("마감 루틴 등록해줘: 엑셀 저장하고 닫기", "마감", "엑셀 저장하고 닫기"),
+    ],
+)
+def test_a_routine_is_registered_when_asked(settings, said, name, task):
+    answer = Routines().handle(said, "네이버 뉴스 열고 제목 읽어줘")
+    assert "등록했습니다" in answer.text and not answer.task
+    assert Routines().all == {name[:16].strip(): task}  # kept on disk
+
+
+def test_routines_run_list_and_go(settings):
+    routines = Routines()
+    routines.handle("메일 열고 확인하는 거 아침 루틴으로 등록해줘")
+    routines.handle("보고서 저장하는 거 마감 루틴으로 등록해줘")
+    for said in ("아침 루틴 실행해줘", "아침 루틴 해줘", "아침 루틴 10분 동안 진행해줘"):
+        answer = routines.handle(said)
+        assert answer.task.startswith("메일 열고 확인하는") and said in answer.task
+    assert "아침, 마감" in routines.handle("루틴 목록 보여줘").text
+    assert "아침, 마감" in routines.handle("저녁식사 루틴 실행해줘").text
+    assert "지웠습니다" in routines.handle("마감 루틴 삭제해줘").text
+    assert list(Routines().all) == ["아침"]
+
+
+@pytest.mark.parametrize("text", ["네이버 열어줘", "이 버튼 열 번 반복해서 눌러줘", "운동 루틴 추천 영상 찾아줘", "매일 뉴스 읽어줘"])
+def test_ordinary_requests_are_never_registered(settings, text):
+    routines = Routines()
+    assert routines.handle(text) is None and not routines.all and not routines.about(text)
+
+
+def test_a_routine_goes_to_the_ai_with_its_steps(tasks):
+    tasks.start(["뉴스 사이트 돌면서 제목 정리해줘"])
+    tasks.running = False
+    tasks._remember()
+    tasks.start(["방금 한 거 뉴스 루틴으로 등록해줘"])
+    assert "등록했습니다" in tasks.reply.text and len(tasks.worker.sent) == 1
+    tasks.start(["뉴스 루틴 20분 동안 실행해줘"])
+    job = tasks.worker.sent[-1]["run"]
+    assert job["text"].startswith("뉴스 사이트 돌면서 제목 정리해줘") and lasting(job["text"]) == 1200
+
+
+def test_a_draft_does_nothing_until_the_user_has_finished(tasks, monkeypatch):
+    monkeypatch.setattr(tasks, "ready", lambda: True)
+    number = tasks.draft("보고서 정리해줘")
+    assert tasks.worker.sent[-1]["run"]["held"] is True and not tasks.status()["running"]
+    assert tasks.start(["보고서 정리해 줘"]) == number
+    assert tasks.worker.sent[-1] == {"go": True} and tasks.status()["running"]
+    assert not tasks.memory.entries
+
+
+def test_a_draft_is_dropped_when_the_user_goes_on(tasks, monkeypatch):
+    monkeypatch.setattr(tasks, "ready", lambda: True)
+    tasks.draft("보고서 정리해줘")
+    tasks.worker.ready = SimpleNamespace(clear=lambda: None, wait=lambda s: True)
+    tasks.start(["보고서 정리해줘 그리고 저장해줘"])
+    sent = tasks.worker.sent
+    assert {"stop": True} in sent and {"go": True} not in sent
+    assert sent[-1]["run"]["text"].endswith("저장해줘") and not sent[-1]["run"]["held"]
+    assert not tasks.memory.entries
+
+
+def test_quick_commands_and_notes_are_not_drafted(tasks, monkeypatch):
+    monkeypatch.setattr(tasks, "ready", lambda: True)
+    assert tasks.draft("루틴 목록 보여줘") == 0
+    tasks.start(["보고서 정리해줘"])
+    assert tasks.draft("제목도 바꿔줘") == 0 and len(tasks.worker.sent) == 1
+
+
+def test_a_task_that_failed_is_told_to_the_ai_again(tasks):
+    session = Session()
+    tasks.ais.ai = SimpleNamespace(session=lambda: session, close=lambda: None, tidy=lambda: None)
+    for status, by in (("done", session), ("error", None), ("stopped", None)):
+        tasks.start(["보고서 정리해줘"])
+        tasks.reply.feed(f"[ 1.0] result: {status} after 1 turn(s), 0 command(s)")
+        tasks.running = False
+        tasks._remember()
+        assert tasks.memory.entries[-1].by is by
+    tasks.ais.ai = None
+
+
+def test_the_user_never_sees_technical_errors(settings, tmp_path):
+    reply = Reply()
+    reply.feed("[  1.000] result: error after 0 turn(s), 0 command(s) [COMError: (-2147220991, 'x')]")
+    assert "COMError" not in reply.text and "다시 말씀해" in reply.text
+    assert "COMError" in (tmp_path / "errors.log").read_text(encoding="utf-8")
+    reply.feed("[  1.000] result: stuck after 3 turn(s), 4 command(s) [skipped a third attempt]")
+    assert "할 수 없었습니다" in reply.text
+
+
+def test_an_app_that_cannot_be_read_does_not_end_the_task():
+    class ComError(Exception):
+        pass
+
+    class Api:
+        def ElementFromHandle(self, hwnd):
+            raise ComError("no subscribers")
+
+    reader = ScreenReader()
+    reader.thread.submit(lambda: None).result()
+    reader.api = Api()
+    assert reader._read(1) == []
+
+
+def test_installed_apps_open_by_name(settings, tmp_path):
+    listed = [["Google Chrome", "Chrome"], ["Python 3.12 (64-bit)", "py"], ["카카오톡", "kakao"], ["Uninstall Node.js", "un"]]
+    (tmp_path / "apps.json").write_text(json.dumps(listed), encoding="utf-8")
+    assert apps.find("크롬") == "shell:AppsFolder\\Chrome" and apps.find("카톡") == "shell:AppsFolder\\kakao"
+    assert apps.find("다운로드 폴더") == "shell:Downloads"
+    assert not apps.find("Uninstall Node.js") and not apps.find("없는앱")
+    assert instant.match("카카오톡 열어줘").app.endswith("kakao")
+    assert instant.match("그 파일 열어줘") is None
+
+
+def test_the_microphone_waits_for_the_end_of_the_sentence():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs node")
+    page = (server.UI / "widget.html").read_text(encoding="utf-8")
+    words = [line for line in page.splitlines() if line.startswith(("const norm", "const STOP", "const YES", "const NO ", "const ENDING"))]
+    code = page.partition("/* turn-taking */")[2].partition("/* end turn-taking */")[0]
+    script = "\n".join(words) + code + """
+let now = 0, jobs = [], n = 0;
+globalThis.setTimeout = (f, ms) => { jobs.push({ at: now + ms, f, id: ++n }); return n; };
+globalThis.clearTimeout = (id) => { jobs = jobs.filter((j) => j.id !== id); };
+const until = (t) => { for (;;) { jobs.sort((a, b) => a.at - b.at); if (!jobs[0] || jobs[0].at > t) break; const j = jobs.shift(); now = j.at; j.f(); } now = t; };
+const play = (said) => {
+  now = 0; jobs = []; const log = [];
+  const turn = new Turn({ asked: () => false, show() {}, think: (t) => log.push([now, 'think', t]), forget: () => log.push([now, 'forget']), submit: (t) => log.push([now, 'submit', t]) });
+  for (const [at, id, text] of said) { until(at); turn.hear(id, text, []); }
+  until(60000); return log;
+};
+console.log(JSON.stringify([
+  play([[0, 'a', '유튜브 열어줘']]),
+  play([[0, 'a', '네이버 열어줘'], [1200, 'b', '그리고 날씨도 검색해줘']]),
+  play([[0, 'a', '메모장을 열고'], [2800, 'b', '안녕이라고 써줘']]),
+  play([[0, 'a', '멈춰']]),
+  play([[0, 'a', '유튜브 열어줘'], [900, 'a', '유튜브 열어줘'], [4000, 'a', '유튜브 열어 줘.']]),
+  play([[0, 'a', '유튜브 열어줘'], [4000, 'a', '유튜브 열어줘 소리도 키워줘']]),
+]));
+"""
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    simple, goes_on, pause, stop, revised, more = json.loads(done.stdout)
+    assert simple == [[450, "think", "유튜브 열어줘"], [1500, "submit", "유튜브 열어줘"]]
+    assert [e[1] for e in goes_on] == ["think", "forget", "think", "submit"]
+    assert goes_on[-1] == [2700, "submit", "네이버 열어줘 그리고 날씨도 검색해줘"]
+    assert [e[1:] for e in pause if e[1] == "submit"] == [["submit", "메모장을 열고 안녕이라고 써줘"]]
+    assert stop[0][0] <= 150
+    assert [e[1] for e in revised] == ["think", "submit"]
+    assert [e[2] for e in more if e[1] == "submit"] == ["유튜브 열어줘", "소리도 키워줘"]
+
+
+def test_a_timed_task_cannot_end_early():
+    from barohae.runner import WidgetBrain
+
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain.cfg = SimpleNamespace(dry_run=False, early_done_threshold=0.8, max_seconds=1800)
+    brain.executor, brain.feedback = SimpleNamespace(max_wait=600), []
+    brain.plan_time("이 화면을 30초 이상 내려줘")
+    brain.began = time.monotonic() - 10
+    brain._done_summary = "끝"
+    brain._too_early()
+    assert brain._done_summary is None and "30 s" in brain.feedback[0] and brain.executor.max_wait == 10000
+    brain._done_summary = "할 수 없습니다: 화면이 없습니다"
+    brain._too_early()
+    assert brain._done_summary
+    brain.began, brain._done_summary = time.monotonic() - 31, "끝"
+    brain._too_early()
+    assert brain._done_summary == "끝"
+
+
+def test_a_used_up_limit_is_explained_in_korean():
+    text = cli_error("You've hit your 5-hour limit · resets 2am (Asia/Seoul)")
+    assert "한도" in text and "2am" in text and "hit your" not in text

@@ -35,10 +35,28 @@ PLANNER = (
     "force for the whole session. Reply only with command lines, no prose, no tool calls and no code fences. "
     "The newest Task line is the only request to act on; earlier ones are conversation history."
 )
+DROPPED = (
+    "The last Task was cut off: the user was still speaking. None of your commands for it ran. Forget it; only the "
+    "Task below counts."
+)
+READY = "No task yet. Reply with: ready"
 HANDOVER = (
     "Do not write commands now. In at most 12 short lines, note for yourself what the user wants, what is finished, "
     "what is left, and any facts, names and addresses you still need."
 )
+
+
+def known_prompt() -> str:
+    """The operating instructions used last time, so a conversation can be opened with them before the first request."""
+    try:
+        return (data_dir() / "prompt.txt").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def keep_prompt(system: str) -> None:
+    if system != known_prompt():
+        (data_dir() / "prompt.txt").write_text(system, encoding="utf-8")
 
 
 def find_program(name: str) -> str:
@@ -87,7 +105,7 @@ def cli_error(output: str, code: int | None = 1) -> str:
         return "로그인이 필요합니다. 설정에서 로그인해 주세요."
     errors = [line.strip() for line in output.splitlines() if re.match(r"\s*error\b", line, re.I)]
     reason = errors[-1] if errors else output.strip()[-300:]
-    if re.search(r"usage limit|hit your limit|rate limit|quota", reason, re.I):
+    if re.search(r"usage limit|hit your [^.]{0,20}limit|rate limit|quota", reason, re.I):
         when = re.search(r"(?:try again at|resets?(?: at)?)\s+([^.\n]+)", reason, re.I)
         return "AI 사용 한도가 소진되었습니다. " + (f"{when[1].strip()} 이후 다시 쓰거나 " if when else "") + "다른 AI를 선택해 주세요."
     return (reason or f"프로그램 종료 코드 {code}")[:300]
@@ -138,6 +156,7 @@ class Session:
         self.screen = ""
         self.items: list[str] = []
         self.partial = 0  # lists in a row that only named changes
+        self.dropped = False  # its last task was only half a sentence and was not carried out
 
     def _changed_items(self, text: str) -> str:
         """Replace the list of clickable items by what changed in it, when that is much shorter."""
@@ -164,6 +183,9 @@ class Session:
         if system != self.system:
             out.append(("text", f"Operating instructions:\n{system}"))
             self.system = system
+        if self.dropped:
+            out.append(("text", DROPPED))
+            self.dropped = False
         if news := memory.news(self.known, self):
             out.append(("text", news))
         self.known = len(memory.entries)
@@ -285,7 +307,9 @@ class Claude:
         session = None
         try:
             session = ClaudeSession(self.model)
-            session.ask([{"type": "text", "text": "Reply with: ready"}])
+            system = known_prompt()
+            parts = session.told.parts(system, [("text", READY)], self.memory) if system else [("text", READY)]
+            session.ask([{"type": "text", "text": text} for _, text in parts])
             self.spare = session
         except RuntimeError:
             if session:
@@ -324,6 +348,7 @@ class Claude:
 
     def ask(self, messages: list[dict], on_text: OnText = None) -> str:
         system, parts = split_messages(messages)
+        keep_prompt(system)
         with self.lock:
             session = self.current
             if session is None or not session.alive() or session.told.turns >= self.MAX_TURNS:
@@ -407,10 +432,25 @@ class RpcAI:
             with self.lock:
                 try:
                     self._ensure()
+                    self._open()
                 except RuntimeError:
                     pass
 
         threading.Thread(target=run, daemon=True).start()
+
+    def _open(self) -> None:
+        """Start the conversation before it is needed: its first reply is the slow one."""
+        if not self.talk and (system := known_prompt()):
+            self._send(system, [("text", READY)], None)
+
+    def ask(self, messages: list[dict], on_text: OnText = None) -> str:
+        system, parts = split_messages(messages)
+        keep_prompt(system)
+        with self.lock:
+            return self._send(system, parts, on_text)
+
+    def _send(self, system: str, parts: list[tuple[str, str]], on_text: OnText) -> str:
+        raise NotImplementedError
 
     def ready(self) -> bool:
         return self.process is not None and self.process.alive()
@@ -420,6 +460,10 @@ class RpcAI:
         with self.lock:
             if self.told.turns >= self.TIDY_TURNS:
                 self.talk = ""
+                try:
+                    self._open()
+                except RuntimeError:
+                    pass
 
     def session(self) -> Session | None:
         return self.told
@@ -474,49 +518,50 @@ class Codex(RpcAI):
         if not process.request("account/read", {}, 30).get("account"):
             process.close()
             raise RuntimeError("로그인이 필요합니다. 설정에서 로그인해 주세요.")
+        models = {m.get("id"): m.get("isDefault") for m in process.request("model/list", {}, 20).get("data") or []}
+        if models and self.model not in models:  # not offered to this account
+            self.model = next((name for name, default in models.items() if default), "")
         return process
 
-    def ask(self, messages: list[dict], on_text: OnText = None) -> str:
-        system, parts = split_messages(messages)
+    def _send(self, system: str, parts: list[tuple[str, str]], on_text: OnText) -> str:
         text: list[str] = []
         end: dict = {}
 
-        with self.lock:
-            process = self._ensure()
-            if not self.talk or self.told.turns >= self.MAX_TURNS or system != self.told.system:
-                self.told = Session()
-                self.told.system = system
-                self.talk = process.request("thread/start", {
-                    "baseInstructions": f"{PLANNER}\n\n{system}", "sandbox": "read-only", "approvalPolicy": "never",
-                    "ephemeral": True, "cwd": str(work_dir()), "config": {"web_search": "disabled"},
-                    **({"model": self.model} if self.model else {}),
-                }, 30)["thread"]["id"]  # fmt: skip
-            thread = self.talk
-            items = [
-                {"type": "text", "text": data, "text_elements": []}
-                if kind == "text"
-                else {"type": "image", "url": f"data:{kind};base64,{data}"}
-                for kind, data in self.told.parts(system, parts, self.memory)
-            ]
+        process = self._ensure()
+        if not self.talk or self.told.turns >= self.MAX_TURNS or system != self.told.system:
+            self.told = Session()
+            self.told.system = system
+            self.talk = process.request("thread/start", {
+                "baseInstructions": f"{PLANNER}\n\n{system}", "sandbox": "read-only", "approvalPolicy": "never",
+                "ephemeral": True, "cwd": str(work_dir()), "config": {"web_search": "disabled"},
+                **({"model": self.model} if self.model else {}),
+            }, 30)["thread"]["id"]  # fmt: skip
+        thread = self.talk
+        items = [
+            {"type": "text", "text": data, "text_elements": []}
+            if kind == "text"
+            else {"type": "image", "url": f"data:{kind};base64,{data}"}
+            for kind, data in self.told.parts(system, parts, self.memory)
+        ]
 
-            def on_event(message: dict) -> None:
-                params = message.get("params") or {}
-                if params.get("threadId") != thread:
-                    return
-                if message["method"] == "item/agentMessage/delta":
-                    text.append(params.get("delta") or "")
-                    if on_text:
-                        on_text(text[-1])
-                elif message["method"] == "error" and not params.get("willRetry"):
-                    raise RuntimeError(cli_error(str((params.get("error") or {}).get("message"))))
-                elif message["method"] == "turn/completed":
-                    end.update(params)
+        def on_event(message: dict) -> None:
+            params = message.get("params") or {}
+            if params.get("threadId") != thread:
+                return
+            if message["method"] == "item/agentMessage/delta":
+                text.append(params.get("delta") or "")
+                if on_text:
+                    on_text(text[-1])
+            elif message["method"] == "error" and not params.get("willRetry"):
+                raise RuntimeError(cli_error(str((params.get("error") or {}).get("message"))))
+            elif message["method"] == "turn/completed":
+                end.update(params)
 
-            started = process.request("turn/start", {"threadId": thread, "input": items, "effort": "low"}, 30, on_event)
-            self.turn = (started.get("turn") or {}).get("id") or ""
-            if not end:
-                done = lambda m: m.get("method") == "turn/completed" and m["params"].get("threadId") == thread  # noqa: E731
-                end.update(process.wait(done, 90, on_event))
+        started = process.request("turn/start", {"threadId": thread, "input": items, "effort": "low"}, 30, on_event)
+        self.turn = (started.get("turn") or {}).get("id") or ""
+        if not end:
+            done = lambda m: m.get("method") == "turn/completed" and m["params"].get("threadId") == thread  # noqa: E731
+            end.update(process.wait(done, 90, on_event))
         self.turn = ""
         turn = end.get("turn") or {}
         if turn.get("status") == "failed":
@@ -532,8 +577,7 @@ class Gemini(RpcAI):
         process.request("initialize", {"protocolVersion": 1, "clientCapabilities": capabilities}, 60)
         return process
 
-    def ask(self, messages: list[dict], on_text: OnText = None) -> str:
-        system, parts = split_messages(messages)
+    def _send(self, system: str, parts: list[tuple[str, str]], on_text: OnText) -> str:
         text: list[str] = []
 
         def on_event(message: dict) -> None:
@@ -543,16 +587,15 @@ class Gemini(RpcAI):
                 if on_text:
                     on_text(text[-1])
 
-        with self.lock:
-            process = self._ensure()
-            if not self.talk or self.told.turns >= self.MAX_TURNS:
-                started = process.request("session/new", {"cwd": str(work_dir()), "mcpServers": []}, 60)
-                self.talk, self.told = started["sessionId"], Session()
-            prompt = [
-                {"type": "text", "text": data} if kind == "text" else {"type": "image", "mimeType": kind, "data": data}
-                for kind, data in self.told.parts(f"{PLANNER}\n\n{system}", parts, self.memory)
-            ]
-            process.request("session/prompt", {"sessionId": self.talk, "prompt": prompt}, 90, on_event)
+        process = self._ensure()
+        if not self.talk or self.told.turns >= self.MAX_TURNS:
+            started = process.request("session/new", {"cwd": str(work_dir()), "mcpServers": []}, 60)
+            self.talk, self.told = started["sessionId"], Session()
+        prompt = [
+            {"type": "text", "text": data} if kind == "text" else {"type": "image", "mimeType": kind, "data": data}
+            for kind, data in self.told.parts(f"{PLANNER}\n\n{system}", parts, self.memory)
+        ]
+        process.request("session/prompt", {"sessionId": self.talk, "prompt": prompt}, 90, on_event)
         return "".join(text)
 
 

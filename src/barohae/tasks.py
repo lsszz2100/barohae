@@ -9,22 +9,35 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 
-from . import instant
+from . import apps, instant
 from .cli_ai import NO_WINDOW, CliAIs, kill_tree
 from .desktop import WINDOWS, Desktop
+from .durations import time_limit
 from .memory import Entry, Memory
+from .paths import data_dir
+from .routines import Routines
 from .settings import API_VENDOR, KEY_ENV, Settings
 
-TASK_S = 30 * 60
-MAX_TASK_S = 8 * 3600
+ERROR_LOG_BYTES = 200_000
 _LOG = r"\[\s*[\d.]+\]\s+"
 
 
-def task_seconds(text: str) -> int:
-    """Time limit for a request; "15분 동안" and "2시간" get that long plus some slack."""
-    asked = sum(int(n) * (3600 if unit == "시간" else 60) for n, unit in re.findall(r"(\d+)\s*(시간|분)", text))
-    return min(MAX_TASK_S, max(TASK_S, asked + 300))
+def log_error(text: str) -> None:
+    """Technical details go to a file, not to the user."""
+    path = data_dir() / "errors.log"
+    try:
+        if path.exists() and path.stat().st_size > ERROR_LOG_BYTES:
+            path.unlink()
+        with path.open("a", encoding="utf-8") as file:
+            file.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text[:1000]}\n")
+    except OSError:
+        pass
+
+
+def _same(a: str, b: str) -> bool:
+    return "".join(a.split()) == "".join(b.split())
 
 
 class Reply:
@@ -34,6 +47,7 @@ class Reply:
         self.text = ""
         self.fresh = False  # said in the last turn, so it is the answer itself
         self.ended = False
+        self.status = ""
 
     def feed(self, line: str, ai_error: str = "") -> None:
         if line.startswith("[note] "):
@@ -45,6 +59,7 @@ class Reply:
         elif m := re.match(_LOG + r"result: (\w+) after \d+ turn\(s\), \d+ command\(s\)(.*)$", line):
             self.ended = True
             status, rest = m[1], m[2]
+            self.status = status
             summary = rest.lstrip(":; ").partition(" [")[0]
             if status in ("done", "asked"):
                 if not self.fresh:
@@ -59,7 +74,12 @@ class Reply:
             elif status == "timeout":
                 self.text = "시간 안에 끝내지 못했습니다."
             else:
-                self.text = f"작업을 끝내지 못했습니다. {rest.lstrip(':; ')}".strip()[:300]
+                log_error(f"{status}{rest}")
+                self.text = (
+                    "여러 방법으로 해 봤지만 할 수 없었습니다."
+                    if status in ("stuck", "max_turns")
+                    else "문제가 생겨 이 작업은 하지 못했습니다. 다시 말씀해 주세요."
+                )
 
 
 class Worker:
@@ -113,6 +133,7 @@ class Tasks:
         self.one = threading.Lock()  # one start or stop at a time
         self.warming = threading.Lock()
         self.version = 0
+        self.listed = False
         self.id = 0
         self.running = False
         self.stopping = False
@@ -120,12 +141,18 @@ class Tasks:
         self.reply = Reply()
         self.entry = Entry("")
         self.ai_error = ""
+        self.routines = Routines()
+        self.drafted = ""  # words the user may still be adding to; the AI thinks, but nothing is carried out
+        self.told_at_start: object = None
         self.late = ""  # said while a task ran and not yet taken by it
         self.worker: Worker | None = None
         self.spare: Worker | None = None
 
     def warm(self) -> None:
         """Have two loaded runners (one is a spare for after a forced stop) and the AI's program running."""
+        if WINDOWS and not self.listed:
+            self.listed = True
+            threading.Thread(target=apps.refresh, daemon=True).start()
         with self.warming:
             if self.settings.method(self.settings.active) == "cli":
                 self.ais.use(self.settings.active, self.settings.model(self.settings.active))
@@ -148,8 +175,8 @@ class Tasks:
             return {
                 "version": self.version,
                 "id": self.id,
-                "running": self.running,
-                "reply": self.reply.text or self.ai_error,
+                "running": self.running and not self.drafted,
+                "reply": "" if self.drafted else self.reply.text or self.ai_error,
                 "confirm": self.question,
                 "ready": self.ready(),
                 "ai": self.settings.active,
@@ -191,6 +218,11 @@ class Tasks:
         self.bump()
 
     def _finish(self) -> None:
+        if self.drafted:  # nothing was carried out, so there is nothing to show or to remember
+            self.running, self.stopping, self.drafted, self.ai_error = False, False, "", ""
+            if self.ais.ai and (session := self.ais.ai.session()):
+                session.dropped = True
+            return
         if self.stopping:
             self.reply.text = "멈췄습니다."
         elif not self.reply.ended:
@@ -214,12 +246,33 @@ class Tasks:
 
     def _remember(self) -> None:
         self.entry.result = self.reply.text
-        if self.entry.by is not None and self.ais.ai:
-            self.entry.by = self.ais.ai.session()
+        if self.entry.by is not None:
+            session = self.ais.ai.session() if self.ais.ai else None
+            finished = self.reply.status in ("done", "asked", "unverified")
+            same = self.told_at_start in (None, session)
+            self.entry.by = session if finished and same else None  # else it is told how the task ended
         self.memory.add(self.entry)
 
     def start(self, texts: list[str], live: bool = True) -> int:
         with self.one:
+            if self.drafted:
+                if _same(self.drafted, texts[0]) and self.worker and self.worker.tell({"go": True}):
+                    self.drafted, self.entry.asked = "", texts[0]
+                    self.desktop.focus_target()
+                    self.bump()
+                    return self.id
+                self._halt()
+            recent = self.entry.asked if self.running else self._recent()
+            if (answer := self.routines.handle(texts[0], recent)) and not (self.running and answer.task):
+                if answer.text:
+                    self._tell(texts[0], answer.text)
+                if not answer.task:
+                    self.bump()
+                    return self.id
+                self._begin(texts[0])
+                self._run(answer.task, live, [])
+                self.bump()
+                return self.id
             if self.running and live and self.worker:
                 self.late = texts[0]
                 self.worker.tell({"note": texts[0]})
@@ -234,6 +287,37 @@ class Tasks:
             self.bump()
             return self.id
 
+    def draft(self, text: str, live: bool = True) -> int:
+        """Let the AI work out its first steps while the user may still be speaking. `start` then carries them out."""
+        with self.one:
+            if self.drafted and not _same(self.drafted, text):
+                self._halt()
+            if not text or self.running or not self.ready():
+                return 0
+            if (WINDOWS and instant.pick([text], self.desktop.front_exe())[1]) or self.routines.about(text):
+                return 0  # quick enough without the AI
+            self._begin(text)
+            self.drafted = text
+            self._run(text, live, [], held=True)
+            if not self.running:
+                self.drafted = ""
+            return self.id
+
+    def _recent(self) -> str:
+        """The last real request, for "register what we just did"."""
+        for entry in reversed(self.memory.entries):
+            if entry.asked and not self.routines.about(entry.asked):
+                return entry.asked
+        return ""
+
+    def _tell(self, asked: str, text: str) -> None:
+        if self.running:
+            self.reply.text = text
+            return
+        self._begin(asked)
+        self.reply.text = text
+        self._remember()
+
     def _instant(self, todo: instant.Instant) -> None:
         try:
             if todo.keys:
@@ -245,12 +329,12 @@ class Tasks:
             self.reply.text = str(exc)
         self._remember()
 
-    def _run(self, text: str, live: bool, heard: list[str]) -> None:
+    def _run(self, text: str, live: bool, heard: list[str], held: bool = False) -> None:
         name = self.settings.active
         method, model = self.settings.method(name), self.settings.model(name)
         job = {
-            "text": text, "live": live, "seconds": task_seconds(text), "confirm": self.settings.confirm,
-            "display": self.desktop.target_display(),
+            "text": text, "live": live, "seconds": time_limit(text), "confirm": self.settings.confirm,
+            "display": self.desktop.target_display(), "held": held,
         }  # fmt: skip
         if method == "api":
             key = self.settings.key(name)
@@ -267,6 +351,7 @@ class Tasks:
         job["earlier"] = "" if method == "cli" else self.memory.text()  # a session tracks what it was told itself
         job["heard"] = heard
         self.entry.by = self if method == "cli" else None  # becomes the session itself when the task ends
+        self.told_at_start = self.ais.ai.session() if method == "cli" and self.ais.ai else None
         if live:
             self.desktop.focus_target()
         if not self.worker or not self.worker.alive():
@@ -290,20 +375,23 @@ class Tasks:
     def stop(self) -> None:
         """Ask the runner to stop, which lets go of held keys; if it hangs, end it and use the spare."""
         with self.one:
-            worker = self.worker
-            if not self.running or not worker:
-                return
-            self.late, self.stopping = "", True
-            worker.ready.clear()
-            worker.tell({"stop": True})
-            if self.ais.ai:
-                self.ais.ai.interrupt()
-            if not worker.ready.wait(1.2):
-                self.worker = None
-                kill_tree(worker.proc)
-            if self.running:
-                self._finish()
-            self.bump()
+            self._halt()
+
+    def _halt(self) -> None:
+        worker = self.worker
+        if not self.running or not worker:
+            return
+        self.late, self.stopping = "", True
+        worker.ready.clear()
+        worker.tell({"stop": True})
+        if self.ais.ai:
+            self.ais.ai.interrupt()
+        if not worker.ready.wait(1.2):
+            self.worker = None
+            kill_tree(worker.proc)
+        if self.running:
+            self._finish()
+        self.bump()
 
     def close(self) -> None:
         self.ais.close()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ctypes
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -83,8 +82,8 @@ class ScreenReader:
                 item = items.GetElement(i)
                 box = item.CachedBoundingRectangle
                 found.append((item.CachedControlType, item.CachedName or "", (box.left, box.top, box.right, box.bottom)))
-        except (OSError, ValueError, ctypes.ArgumentError):
-            pass
+        except Exception:  # apps fail here in many ways (COMError is no OSError); the screenshot is enough to go on
+            found = []
         if time.monotonic() - start > SLOW_S:
             self.slow[hwnd] = time.monotonic()
         self.last = (time.monotonic(), hwnd, found)

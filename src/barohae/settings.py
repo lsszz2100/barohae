@@ -20,7 +20,7 @@ KEY_ENV = {"claude": "ANTHROPIC_API_KEY", "gpt": "OPENAI_API_KEY", "gemini": "GE
 DEFAULT_MODEL = {
     ("claude", "cli"): "sonnet",
     ("claude", "api"): "claude-haiku-5-5",
-    ("gpt", "cli"): "gpt-6.3-astra",
+    ("gpt", "cli"): "gpt-6.1-terra",
     ("gpt", "api"): "gpt-6-luna",
     ("gemini", "cli"): "",
     ("gemini", "api"): "gemini-3.1-flash-lite",
@@ -107,7 +107,7 @@ class Settings:
     def update(self, name: str, method: str, model: str = "", key: str = "") -> None:
         with self.lock:
             self.ai[name]["method"] = method
-            if model:
+            if model and model != DEFAULT_MODEL[name, method]:
                 self.ai[name]["models"][method] = model
             else:
                 self.ai[name]["models"].pop(method, None)

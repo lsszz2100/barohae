@@ -5,6 +5,7 @@ stdin, one JSON object per line:
   {"answer": true, "id": 1}   reply to a "[confirm] {...}" line
   {"note": "..."}             what the user says while the task runs; "[note] ..." confirms it was taken
   {"stop": true}              stop now
+  {"go": true}                carry out a task that was started with "held"
   {"glance": 1, "window": 2}  look at this display and window now: a request is being spoken
 stdout: the engine's log, then "[end] <code>" when a task is over and the next one can start.
 """
@@ -21,7 +22,9 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+from . import apps
 from .desktop import WINDOWS, Desktop
+from .durations import lasting, repeating
 from .elements import ITEMS, ScreenReader, lines
 from .engine.act.backend import make_input_backend
 from .engine.act.executor import INPUT_VERBS, ExecResult, Executor
@@ -49,6 +52,10 @@ from .rules import RULES
 CONFIRM_S = 600
 AFTER_ANSWER_S = 1.0
 MAX_WAIT_MS = 600
+REPEAT_WAIT_MS = 10000
+HELD_S = 15  # a held task that never gets its go is dropped
+AGAIN = -1
+CANNOT = "할 수 없"
 FPS = 8.0
 REACTION_S = 1.0
 GLANCE_S = 1.5  # how old a look taken while the user was speaking may be
@@ -63,6 +70,7 @@ class WidgetExecutor(Executor):
     """Adds `open "https://..."` and keeps keys out of the widget."""
 
     desktop: Desktop
+    max_wait = MAX_WAIT_MS
 
     async def execute(self, cmd, frame):
         if not self.live or not WINDOWS:
@@ -70,17 +78,20 @@ class WidgetExecutor(Executor):
         if cmd.verb == "open":
             result = ExecResult(cmd)
             url = cmd.args["text"]
-            if not url.startswith(("https://", "http://")):
-                result.error = "open takes only a web address; for an app press win, type its name and press return"
-            else:
+            if url.startswith(("https://", "http://")):
                 result.error = link_error(url)
+                target = {"url": url}
+            else:
+                target = {"app": apps.find(url.replace("%20", " "))}
+                if not target["app"]:
+                    result.error = "no installed app has exactly that name; press win, type the name and press return"
             if not result.error:
-                await asyncio.to_thread(self.desktop.launch, url=url)
+                await asyncio.to_thread(self.desktop.launch, **target)
                 result.injected = True
             result.posted_t = self.clock.now()
             return result
         if cmd.verb == "wait":
-            cmd.args["ms"] = min(cmd.args["ms"], MAX_WAIT_MS)
+            cmd.args["ms"] = min(cmd.args["ms"], self.max_wait)
         elif cmd.verb in INPUT_VERBS:
             await asyncio.to_thread(self.desktop.focus_target)
         return await super().execute(cmd, frame)
@@ -92,6 +103,9 @@ class WidgetBrain(Brain):
     heard: list[str] = []
     has_session = False
     told = False
+    began = 0.0
+    lasts = 0  # seconds the user wants this to go on
+    repeats = False
     last_move = 0.0
 
     def interrupt(self, reason="user input", keycode=None, at=None):
@@ -120,13 +134,61 @@ class WidgetBrain(Brain):
             if found:
                 self.hints.append(ITEMS + "; ".join(found))
         self.private_hints = list(self.hints)
-        return await super()._turn(turn)
+        if self.lasts:
+            left = self.lasts - self.elapsed()
+            self.hints.append(
+                f"Timed task: {left:.0f} s of {self.lasts} s still to go. Keep doing it; do not write done yet."
+                if left > 0
+                else f"Timed task: the {self.lasts} s are over. Finish with done."
+            )
+        try:
+            return await super()._turn(turn)
+        finally:
+            self._too_early()
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.began
+
+    def _too_early(self) -> None:
+        """Take back a done that comes before the time the user asked for, unless the work turned out impossible."""
+        summary = self._done_summary
+        if summary is None or self.elapsed() >= self.lasts or CANNOT in summary or self.cfg.dry_run:
+            return
+        self._done_summary = None
+        self.feedback.append(f"You wrote done after {self.elapsed():.0f} s, but the user wants {self.lasts} s. Go on.")
+
+    def _asked(self):
+        return super()._asked() and (not self.lasts or self.elapsed() >= self.lasts)
+
+    def _repeats(self, cmd):
+        return super()._repeats(cmd) and not self.repeats
+
+    def _repeats_typing(self):
+        return super()._repeats_typing() and not self.repeats
+
+    def _after_repeat(self, changes0, result):
+        if not self.repeats:
+            return super()._after_repeat(changes0, result)
+        self._retyped = False
+        return False
+
+    def plan_time(self, text: str) -> None:
+        self.lasts, self.repeats = lasting(text), repeating(text)
+        if self.repeats:
+            self.executor.max_wait = REPEAT_WAIT_MS
+            self.cfg.early_done_threshold = None
 
     def take_note(self, text: str) -> None:
         """The user said something while the task runs: plan again with it, keep the task going."""
         line = " ".join(text.split())
         tell(f"[note] {line}")
         self.task = f"{self.task} | The user then said: {line}"
+        if more := lasting(line):
+            self.plan_time(line)
+            self.lasts = round(self.elapsed()) + more
+            self.cfg.max_seconds = max(self.cfg.max_seconds, self.lasts + 300)
+        elif any(word in line for word in ("그만", "말고", "취소")):
+            self.lasts, self.repeats = 0, False
         self.feedback.append(
             f"The user just said: {line!r}. If it changes the task, do that instead. If it is a question, answer it "
             "with one short say line and go on with the task in the same reply; answering is not finishing, so write "
@@ -145,6 +207,7 @@ class Runner:
         self.stop: KillSwitch | None = None
         self.work: asyncio.Future | None = None
         self.questions = 0
+        self.held: asyncio.Event | None = None
         self.look: tuple[float, int, Frame | None] = (0.0, 0, None)
         self.looking = threading.Lock()
 
@@ -163,6 +226,10 @@ class Runner:
             if self.reader:
                 self.reader.glance(message["window"])
             asyncio.get_running_loop().run_in_executor(None, self.glance, message["glance"])
+        elif "go" in message and self.brain:
+            self.brain.began = time.monotonic()
+            if self.held:
+                self.held.set()
         elif "stop" in message and self.work:
             asyncio.get_running_loop().call_later(STOP_S, self.work.cancel)
         elif "answer" in message:
@@ -267,16 +334,29 @@ class Runner:
                     out(f"result: error after 0 turn(s), 0 command(s) [{monitor.error}]")
                     return 2
             brain.note_task_id = tasks.add(job["text"], activate=True).id
+            brain.plan_time(job["text"])
+            brain.began = time.monotonic()
             self.brain = brain
             self.work = asyncio.ensure_future(brain.run(job["text"]))
+            if job.get("held"):
+                brain._hold = self.held = held = asyncio.Event()
+                work = self.work
+                loop.call_later(HELD_S, lambda: held.is_set() or work.cancel())
+                tell("[held]")
             try:
                 result = await self.work
             except asyncio.CancelledError:
                 out("result: stopped after 0 turn(s), 0 command(s)")
                 return 1
             finally:
-                self.work = None
+                waiting = self.held is not None and not self.held.is_set()
+                self.work = self.held = None
             self.brain = None
+            if result.status == "error" and not (
+                result.commands or result.failed_model or waiting or job.get("again")
+            ):
+                out(f"starting over: {result.error}")
+                return AGAIN
             tail = f"; model claimed: {result.summary}" if result.status == "unverified" else ""
             if not tail:
                 tail = f": {result.summary}" if result.summary else ""
@@ -301,6 +381,8 @@ class Runner:
             while (job := await self.jobs.get()) is not None:
                 try:
                     code = await self.run(job, Path(folder))
+                    if code == AGAIN:  # nothing was done yet, so trying once more is safe
+                        code = await self.run({**job, "again": True, "held": False}, Path(folder))
                 except Exception as exc:
                     tell(f"[  0.000] result: error after 0 turn(s), 0 command(s) [{type(exc).__name__}: {exc}]")
                     code = 2

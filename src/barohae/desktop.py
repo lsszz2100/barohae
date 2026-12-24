@@ -149,6 +149,7 @@ class Desktop:
         self.widget = None
         self.pinned = True
         self.view = "panel"
+        self.sizing = threading.Lock()
         if WINDOWS:
             _u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
             threading.Thread(target=self._watch, daemon=True).start()
@@ -222,6 +223,11 @@ class Desktop:
         """Open an https address in a browser, or a known app, and bring it to the front."""
         exe = app or browser or self.front_exe()
         path = app_path(exe) if exe in {"chrome.exe", "msedge.exe", "whale.exe"} else None
+        if app.startswith("shell:"):
+            before = set(_windows())
+            os.startfile(app)
+            threading.Thread(target=self._raise_new, args=(before,), daemon=True).start()
+            return
         if app:
             subprocess.Popen([app])
         elif path:
@@ -232,6 +238,15 @@ class Desktop:
             os.startfile(url)
             return
         threading.Thread(target=self._raise, args=(exe,), daemon=True).start()
+
+    def _raise_new(self, before: set) -> None:
+        """Bring the window that a started app opens to the front."""
+        for _ in range(25):
+            time.sleep(0.2)
+            for hwnd in _windows():
+                if hwnd not in before and _text(_u.GetWindowTextW, hwnd):
+                    self._focus(hwnd)
+                    return
 
     def _raise(self, exe: str) -> None:
         time.sleep(0.4)
@@ -264,6 +279,7 @@ class Desktop:
             if not path:
                 return False
             width, height = SIZES["panel"]
+            self.view = "panel"
             subprocess.Popen([path, f"--app={url}", f"--window-size={width},{height}"])
             deadline = time.monotonic() + 15
             while not self.find_widget():
@@ -273,7 +289,7 @@ class Desktop:
             time.sleep(0.3)  # the browser places the window once more after it shows
         if _u.IsIconic(self.widget):
             _u.ShowWindow(self.widget, SW_RESTORE)
-        self.arrange("panel" if fresh else self.view, centre=True)
+        self.arrange(self.view, centre=True)  # settings may have been opened meanwhile
         return True
 
     def arrange(self, view: str, centre: bool = False) -> None:
@@ -282,6 +298,10 @@ class Desktop:
         if not WINDOWS or not hwnd or view not in SIZES:
             return
         self.view = view
+        with self.sizing:
+            self._arrange(hwnd, self.view, centre)
+
+    def _arrange(self, hwnd, view: str, centre: bool) -> None:
         self._hide_frame(hwnd)
         scale = (_u.GetDpiForWindow(hwnd) or 96) / 96
         width, height = (round(v * scale) for v in SIZES[view])

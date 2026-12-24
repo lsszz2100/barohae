@@ -23,7 +23,7 @@ class Entry:
     asked: str
     actions: list[str] = field(default_factory=list)
     result: str = ""
-    by: object = None  # the AI session that did it, which therefore remembers it
+    by: object = None  # the AI session that finished it, which therefore remembers it
 
     def line(self, age: int) -> str:
         if age >= MIDDLE:

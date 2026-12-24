@@ -71,6 +71,11 @@ class App:
         self.tasks.glance()
         return {}
 
+    def draft(self, body: dict) -> dict:
+        """What the user said so far: let the AI think about it, but do nothing. Empty text: forget it."""
+        text = str(body.get("text") or "").strip()[:4000]
+        return {"id": self.tasks.draft(text, live=body.get("preview") is not True)}
+
     def confirm(self, body: dict) -> dict:
         self.tasks.answer(body.get("id"), body.get("answer") is True)
         return {}
@@ -210,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
         actions = {
             "/api/run": self.app.run, "/api/stop": self.app.stop, "/api/confirm": self.app.confirm,
             "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login,
-            "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/window": self.app.window,
+            "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/draft": self.app.draft, "/api/window": self.app.window,
         }  # fmt: skip
         if path not in actions:
             self._json(404, {"error": "not found"})

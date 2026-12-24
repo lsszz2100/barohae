@@ -199,36 +199,87 @@ let last = null;
   } catch (e) { $('state').textContent = '연결이 끊겼습니다'; version = -1; setTimeout(follow, 1000); }
 })();
 
+/* turn-taking */
+// Decides when the user has finished speaking. A pause for thought is not the end of the sentence.
+const PAUSE = { stop: 120, answer: 500, finished: 1500, unclear: 2300, unfinished: 3300, think: 450 };
+const UNFINISHED = /(?<!라)(니까|거든)$|(그리고|그다음|그다음에|그래서|그런데|근데|또|음+|어+|그|저|그게|하고|고|서|면|면은|는데|은데|인데|한데|던데|다가|려고|을|를|에|에서|에다|에다가|으로|로|랑|한테|의|와|과|까지|부터|이랑)$/;
+class Turn {
+  // think: the words look complete, but may go on. forget: they did go on. submit: the user has finished.
+  constructor(on) { this.on = on; this.pieces = []; this.used = {}; this.last = ''; this.thought = false; }
+  text() { return this.pieces.map((p) => p.text).join(' '); }
+  static pause(t, asked) {
+    if (STOP.test(t)) return PAUSE.stop;
+    if (asked && (YES.test(t) || NO.test(t))) return PAUSE.answer;
+    if (/(라고|라니까)$/.test(t)) return PAUSE.finished;
+    if (UNFINISHED.test(t)) return PAUSE.unfinished;
+    return ENDING.test(t) ? PAUSE.finished : PAUSE.unclear;
+  }
+  // The recogniser keeps revising a result after it was used: only what comes after the used part is new.
+  static rest(text, used) {
+    if (!used) return text;
+    let n = 0, i = 0;
+    while (i < text.length && n < used.length) n += norm(text[i++]).length;
+    const more = text.slice(i).trim();
+    return norm(text).startsWith(used) || norm(more).length > 2 ? more : '';
+  }
+  hear(id, raw, others) {
+    const text = Turn.rest(raw, this.used[id]);
+    const old = this.pieces.find((p) => p.id === id);
+    if (old) Object.assign(old, { text, raw, others }); else if (norm(text)) this.pieces.push({ id, text, raw, others });
+    const all = this.text(), t = norm(all);
+    if (!t || t === this.last) return;   // the same words again: the pause goes on
+    this.last = t;
+    if (this.thought) { this.thought = false; this.on.forget(); }
+    clearTimeout(this.end); clearTimeout(this.early);
+    this.on.show(all);
+    const wait = Turn.pause(t, this.on.asked());
+    if (wait === PAUSE.finished) this.early = setTimeout(() => { this.thought = true; this.on.think(all); }, PAUSE.think);
+    this.end = setTimeout(() => this.finish(), wait);
+  }
+  finish() {
+    clearTimeout(this.early);
+    const all = this.text(), one = this.pieces.length === 1 && !this.used[this.pieces[0].id];
+    const others = one ? this.pieces[0].others || [] : [];
+    for (const p of this.pieces) this.used[p.id] = norm(p.raw);
+    this.pieces = []; this.last = ''; this.thought = false;
+    this.on.submit(all, others);
+  }
+  clear() { clearTimeout(this.end); clearTimeout(this.early); if (this.thought) this.on.forget(); this.pieces = []; this.last = ''; this.thought = false; }
+}
+/* end turn-taking */
+let sessions = 0, order = Promise.resolve();
+const inOrder = (work) => { order = order.then(work).catch(() => {}); return order; };
+const turn = new Turn({
+  asked: () => question !== null,
+  show: (text) => { $('you').textContent = text; glance(); },
+  think: (text) => { if (!running && question === null) inOrder(() => post('/api/draft', { text })); },
+  forget: () => inOrder(() => post('/api/draft', { text: '' })),
+  submit: (text, others) => inOrder(() => submit(text, true, others)),
+});
+
 function startRec() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { setMic(false); say('이 브라우저는 음성 인식을 지원하지 않습니다.'); return; }
   rec = new SR();
   rec.lang = 'ko-KR'; rec.continuous = true; rec.interimResults = true; rec.maxAlternatives = 4;
-  const sent = {};   // result index -> what was already sent for it
-  let timer = null;
+  const session = ++sessions;
   rec.onresult = (ev) => {
-    clearTimeout(timer);
     for (let i = ev.resultIndex; i < ev.results.length; i++) {
-      const result = ev.results[i], text = result[0].transcript.trim(), t = norm(text);
-      if (!t || sent[i] === t) continue;
-      const others = Array.from(result).slice(1).map((r) => r.transcript.trim());
-      if (result.isFinal) { if (!sent[i] || sent[i] !== t) { sent[i] = t; submit(text, true, others); } continue; }
-      if (!isEcho(t)) { $('you').textContent = text; glance(); }
-      // A finished sentence runs after a short pause, without waiting for the final result.
-      if (ENDING.test(t)) timer = setTimeout(() => { sent[i] = t; submit(text, true, others); }, STOP.test(t) ? 80 : 350);
+      const [best, ...rest] = Array.from(ev.results[i]).map((r) => r.transcript.trim());
+      if (norm(best) && !isEcho(norm(best))) turn.hear(session + ':' + i, best, rest);
     }
   };
   rec.onerror = (ev) => {
     if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') { setMic(false); say('마이크 사용을 허용해 주세요.'); }
   };
-  rec.onend = () => { clearTimeout(timer); if (listening) setTimeout(() => listening && startRec(), 100); };
+  rec.onend = () => { if (listening) setTimeout(() => listening && startRec(), 100); };
   rec.start();
 }
 function setMic(on) {
   if (on === listening) return;
   listening = on;
   $('orb').setAttribute('aria-pressed', on);
-  if (on) startRec(); else if (rec) rec.stop();
+  if (on) startRec(); else { turn.clear(); if (rec) rec.stop(); }
   if (last) show(last);
 }
 $('orb').onclick = () => setMic(!listening);

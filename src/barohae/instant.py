@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import quote
 
+from . import apps
+
 NEW_TAB = "https://www.google.com/"
 BROWSERS = {"크롬": "chrome.exe", "엣지": "msedge.exe", "에지": "msedge.exe", "웨일": "whale.exe"}
 SITES = {
@@ -43,7 +45,7 @@ _OPEN = (
     r"|(?:열|켜|접속하|들어가|이동하|실행하)(?:라고|라니까|자))"
 )
 _TAB = r"(?:새\s*)?(?:탭|텝)(?:을|를)?\s*(?:하나|한\s*개)?(?:를|만)?\s*(?:더\s*)?"
-_FILLER = re.compile(r"^(?:오케이|자|야|어|응|아니|그럼|그러면|이제|지금|저기|거기서?|거기에|여기서?|빨리|바로|그냥)[\s,]+")
+_FILLER = re.compile(r"^(?:오케이|음+|자|야|어|응|아니|그럼|그러면|이제|지금|저기|거기서?|거기에|여기서?|빨리|바로|그냥)[\s,]+")
 _names = "|".join(sorted(SITES, key=len, reverse=True))
 _NEW_TAB = re.compile(rf"^{_BROWSER}{_TAB}{_OPEN}$")
 _SITE = re.compile(
@@ -53,6 +55,7 @@ _SEARCH = re.compile(
     rf"^{_BROWSER}(?P<site>{'|'.join(SEARCH)})(?:에서|에)\s*(?P<query>.+?)(?:을|를)?\s*(?:검색|찾아)(?:해)?(?:\s*(?:줘|줘요|봐|봐요|주세요))?$"
 )
 _APP = re.compile(rf"^(?P<app>{'|'.join(APPS)})(?:을|를)?\s*(?:하나\s*)?{_OPEN}$")
+_ANY_APP = re.compile(rf"^(?P<app>\S.{{0,28}}?)(?:을|를)?\s*(?:하나\s*)?{_OPEN}$")
 _SEVERAL_STEPS = re.compile(r"하고|그리고|열고|다음에|한\s*뒤|들어가서|열어서|찾아서|해서")
 
 _DO = rf"(?:\s*(?:해{_ASK}|하자|하라고))?"
@@ -111,6 +114,8 @@ def match(text: str, front_exe: str | None = None) -> Instant | None:
         return Instant(f"{m['site']}에서 {m['query']} 검색했습니다.", url, BROWSERS.get(m["browser"] or ""))
     if m := _APP.match(s):
         return Instant(f"{m['app']} 열었습니다.", app=APPS[m["app"]])
+    if (m := _ANY_APP.match(s)) and (found := apps.find(m["app"])):
+        return Instant(f"{m['app']} 열었습니다.", app=found)
     return None
 
 
