@@ -1,16 +1,22 @@
 """Settings, quick commands, replies and the local server. Nothing here starts an AI or touches the screen."""
 
+import base64
 import http.client
+import io
 import json
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image, ImageDraw
 
 from barohae import connections, instant, server
-from barohae.cli_ai import child_env, split_messages
+from barohae.cli_ai import Session, child_env, split_messages
+from barohae.elements import ITEMS
 from barohae.engine.commands import Command, parse_line
+from barohae.engine.providers.anthropic import build_payload
+from barohae.engine.providers.base import Message
 from barohae.engine.config import Config, ConfigError
 from barohae.memory import TOTAL_CHARS, Entry, Memory
 from barohae.settings import Settings
@@ -194,11 +200,66 @@ def test_a_reply_cut_off_by_stop_is_not_an_error(tasks):
     assert tasks.reply.text == "멈췄습니다." and not tasks.ai_error
 
 
-def test_another_ai_hears_the_earlier_conversation(tasks):
-    tasks.settings.active = "gpt"
-    tasks.memory.add(Entry("안녕", [], "안녕하세요"))
-    tasks.start(["방금 뭐라고 했어"])
-    assert "안녕하세요" in tasks.worker.sent[0]["run"]["earlier"]
+def told(session, memory, system="rules", screen="AAAA"):
+    return session.parts(system, [("text", "Task: x"), ("image/jpeg", screen)], memory)
+
+
+def test_a_session_is_told_everything_once():
+    memory, session = Memory(), Session()
+    memory.add(Entry("예전 일", [], "끝"))
+    first = told(session, memory)
+    assert "rules" in first[0][1] and "예전 일" in first[1][1] and first[-1][0] == "image/jpeg"
+    memory.add(Entry("이 세션이 한 일", [], "끝", session))
+    second = " ".join(text for _, text in told(session, memory))
+    assert "rules" not in second and "예전 일" not in second and "이 세션이 한 일" not in second
+    memory.add(Entry("즉시 명령", [], "열었습니다"))
+    assert "즉시 명령" in " ".join(text for _, text in told(session, memory))
+    assert "이 세션이 한 일" in " ".join(text for _, text in told(Session(), memory))
+
+
+def screenshot(*boxes):
+    image = Image.new("RGB", (640, 360), "white")
+    for box in boxes:
+        ImageDraw.Draw(image).rectangle(box, fill="black")
+    out = io.BytesIO()
+    image.save(out, "JPEG", quality=70)
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def test_an_unchanged_screen_is_not_sent_again():
+    memory, session = Memory(), Session()
+    told(session, memory, screen=screenshot())
+    assert told(session, memory, screen=screenshot((0, 0, 1, 1)))[-1][0] == "text"
+    assert told(session, memory, screen=screenshot((10, 10, 16, 22)))[-1][0] == "image/jpeg"  # one typed letter
+    assert told(session, memory, screen=screenshot((10, 10, 16, 22)))[-1][0] == "text"
+    assert told(session, memory, screen=screenshot())[-1][0] == "image/jpeg"
+
+
+def test_only_changes_in_the_item_list_are_sent():
+    session = Session()
+    items = [f'button "b{i}" {i} 5' for i in range(20)]
+    assert session._changed_items("Task: x\n" + ITEMS + "; ".join(items)).endswith("; ".join(items))
+    assert session._changed_items(ITEMS + "; ".join(items)) == "Clickable items: as listed before"
+    changed = session._changed_items(ITEMS + "; ".join([*items[1:], 'link "new" 9 9']))
+    assert 'new: link "new" 9 9' in changed and 'gone: button "b0" 0 5' in changed and "b7" not in changed
+    other = ITEMS + "; ".join(f'link "c{i}" {i} 5' for i in range(20))
+    assert session._changed_items(other) == other
+    full = [session._changed_items(other) == other for _ in range(Session.FULL_LIST_EVERY + 1)]
+    assert full[-1] and not any(full[:-1])
+
+
+def test_other_guesses_of_the_speech_reach_the_ai(tasks):
+    tasks.start(["보고서 전리해줘", "보고서 정리해줘", "보고 정리해줘", "넷째"])
+    assert tasks.worker.sent[0]["run"]["heard"] == ["보고서 정리해줘", "보고 정리해줘"]
+
+
+def test_a_look_ahead_is_only_taken_between_tasks(tasks):
+    tasks.desktop.target = 7
+    tasks.glance()
+    assert tasks.worker.sent == [{"glance": 1, "window": 7}]
+    tasks.start(["보고서 정리해줘"])
+    tasks.glance()
+    assert len(tasks.worker.sent) == 2
 
 
 def test_every_ai_is_told_what_was_done_even_after_a_stop(tasks):
@@ -206,12 +267,12 @@ def test_every_ai_is_told_what_was_done_even_after_a_stop(tasks):
     tasks._line(tasks.worker, '[  1.0] cmd 1.1  open "https://example.com/report"')
     tasks.worker.ready.wait = lambda _=None: True
     tasks.stop()
-    for name in ("claude", "gpt", "gemini"):
-        tasks.settings.active = name
-        tasks.start(["아까 하던 것 이어서 해줘"])
-        earlier = tasks.worker.sent[-1]["run"]["earlier"]
-        assert "보고서 정리해줘" in earlier and "example.com/report" in earlier and "멈췄습니다" in earlier
-        tasks._line(tasks.worker, "[end] 0")
+    earlier = tasks.memory.text()
+    assert "보고서 정리해줘" in earlier and "example.com/report" in earlier and "멈췄습니다" in earlier
+    tasks.settings.update("gpt", "api", "gpt-6-luna", "key-value")
+    tasks.settings.active = "gpt"
+    tasks.start(["아까 하던 것 이어서 해줘"])
+    assert tasks.worker.sent[-1]["run"]["earlier"] == earlier  # the API has no session of its own
 
 
 def test_memory_keeps_old_tasks_short_and_never_grows_without_end():
@@ -299,3 +360,8 @@ def test_keys_are_only_sent_over_https():
 
 def test_messages_are_split_for_the_programs():
     assert split_messages([{"role": "system", "content": "rules"}, {"role": "user", "content": "hi"}])
+
+
+def test_the_fixed_part_of_an_anthropic_request_is_cached():
+    payload = build_payload("m", [Message("system", "rules"), Message("user", "hi")], [], 10)
+    assert payload["system"][0]["cache_control"] == {"type": "ephemeral"}

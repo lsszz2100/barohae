@@ -5,6 +5,7 @@ stdin, one JSON object per line:
   {"answer": true, "id": 1}   reply to a "[confirm] {...}" line
   {"note": "..."}             what the user says while the task runs; "[note] ..." confirms it was taken
   {"stop": true}              stop now
+  {"glance": 1, "window": 2}  look at this display and window now: a request is being spoken
 stdout: the engine's log, then "[end] <code>" when a task is over and the next one can start.
 """
 
@@ -17,10 +18,11 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from .desktop import WINDOWS, Desktop
-from .elements import ScreenReader, lines
+from .elements import ITEMS, ScreenReader, lines
 from .engine.act.backend import make_input_backend
 from .engine.act.executor import INPUT_VERBS, ExecResult, Executor
 from .engine.act.interrupt import UserInputMonitor
@@ -28,7 +30,7 @@ from .engine.brain import Brain, BrainConfig, Printer
 from .engine.capture.backends import make_backend
 from .engine.capture.capturer import Capturer
 from .engine.capture.displays import cursor_position, pick_display
-from .engine.capture.gate import ChangeGate
+from .engine.capture.gate import ChangeGate, encode_jpeg
 from .engine.capture.ring import FrameRing
 from .engine.clock import SessionClock
 from .engine.commands import describe_command
@@ -40,6 +42,7 @@ from .engine.safety import KillSwitch, SafetyGate
 from .engine.safety.gate import CLOSE_REASON
 from .engine.tasks import TaskStore
 from .engine.telemetry import Telemetry
+from .engine.types import Frame
 from .paths import data_dir
 from .rules import RULES
 
@@ -48,6 +51,7 @@ AFTER_ANSWER_S = 1.0
 MAX_WAIT_MS = 600
 FPS = 8.0
 REACTION_S = 1.0
+GLANCE_S = 1.5  # how old a look taken while the user was speaking may be
 STOP_S = 0.25  # time to end by itself before a waiting model call is cut off
 
 
@@ -85,7 +89,7 @@ class WidgetExecutor(Executor):
 class WidgetBrain(Brain):
     desktop: Desktop
     reader: ScreenReader | None = None
-    earlier = ""
+    heard: list[str] = []
     has_session = False
     told = False
     last_move = 0.0
@@ -107,12 +111,14 @@ class WidgetBrain(Brain):
     async def _turn(self, turn):
         first = not self.told
         self.told = True
-        self.hints = [self.earlier] if self.earlier and (first or not self.has_session) else []
+        self.hints = []
+        if self.heard and (first or not self.has_session):
+            self.hints.append("Speech recognition also heard: " + " / ".join(repr(t) for t in self.heard))
         frame = self.ring.newest()
         if self.reader and frame and frame.display:
-            found = lines(await self.reader.read(self.desktop.target), frame.display, frame, self.space == "norm1000")
+            found = lines(await self.reader.read(self.desktop.target, GLANCE_S if first else 0), frame.display, frame, self.space == "norm1000")
             if found:
-                self.hints.append("Clickable items (name, centre x y): " + "; ".join(found))
+                self.hints.append(ITEMS + "; ".join(found))
         self.private_hints = list(self.hints)
         return await super()._turn(turn)
 
@@ -139,6 +145,8 @@ class Runner:
         self.stop: KillSwitch | None = None
         self.work: asyncio.Future | None = None
         self.questions = 0
+        self.look: tuple[float, int, Frame | None] = (0.0, 0, None)
+        self.looking = threading.Lock()
 
     def listen(self, loop: asyncio.AbstractEventLoop) -> None:
         for line in sys.stdin:
@@ -151,12 +159,30 @@ class Runner:
     def receive(self, message: dict) -> None:
         if "run" in message:
             self.jobs.put_nowait(message["run"])
+        elif "glance" in message and not self.brain:
+            if self.reader:
+                self.reader.glance(message["window"])
+            asyncio.get_running_loop().run_in_executor(None, self.glance, message["glance"])
         elif "stop" in message and self.work:
             asyncio.get_running_loop().call_later(STOP_S, self.work.cancel)
         elif "answer" in message:
             self.answers.put_nowait(message)
         elif "note" in message and self.brain:
             self.brain.take_note(message["note"])
+
+    def glance(self, index: int) -> None:
+        if not self.looking.acquire(blocking=False):
+            return
+        try:
+            when, display = time.monotonic(), pick_display(index)
+            image = make_backend().grab(display, Config().max_edge)
+            jpeg = encode_jpeg(image, Config().jpeg_quality)
+            frame = Frame(jpeg=jpeg, width=image.width, height=image.height, t=0.0, display=display)
+            self.look = (when, index, frame)
+        except (OSError, RuntimeError):
+            pass
+        finally:
+            self.looking.release()
 
     async def confirm(self, cmd, verdict) -> bool:
         """Ask in the widget. No answer counts as no."""
@@ -201,6 +227,9 @@ class Runner:
             loop.call_soon_threadsafe(executor.release_all)
 
         ring = FrameRing(config.ring_size)
+        when, seen, look = self.look
+        if look and seen == job["display"] and time.monotonic() - when < GLANCE_S:
+            ring.push(replace(look, t=clock.now()))
         capturer = Capturer(
             make_backend(), pick_display(config.display), clock, ring, fps=config.fps, max_edge=config.max_edge,
             jpeg_quality=config.jpeg_quality, gate=ChangeGate(config.change_threshold, config.heartbeat_s),
@@ -220,11 +249,12 @@ class Runner:
                 clock=clock, telemetry=log, tasks=tasks, killswitch=stop, printer=out, cursor=cursor_position,
                 config=BrainConfig(
                     max_turns=5000, max_seconds=config.max_seconds, max_tokens=config.max_tokens,
-                    app_response_timeout_s=REACTION_S, dry_run=not live, draw=False, rules=RULES,
+                    app_response_timeout_s=REACTION_S, dry_run=not live, draw=False,
+                    rules=RULES + (f"\n{job['earlier']}\n" if job["earlier"] else ""),
                 ),
             )  # fmt: skip
             brain.desktop, brain.reader = self.desktop, self.reader
-            brain.earlier, brain.has_session = job["earlier"], job["has_session"]
+            brain.heard, brain.has_session = job["heard"], job["has_session"]
             if live:
                 executor.user_event_count = lambda: brain.takeovers
 

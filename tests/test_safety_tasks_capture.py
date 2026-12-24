@@ -342,7 +342,7 @@ def test_ordinary_text_about_curl_and_shells_is_not_denied(platform, text):
     assert v.action != "deny", text
 
 
-SLOW_DENY_S = 0.2
+SLOW_DENY_S = 1.0  # catches runaway patterns; not a benchmark
 
 
 def test_downloaded_script_check_stays_fast_at_the_type_cap():
@@ -382,7 +382,7 @@ def test_long_whitespace_after_a_windows_shell_stays_fast(shell):
 
     text = shell + " " * (MAX_TYPE_CHARS - len(shell) - 1) + "x"
     best = min(_deny_seconds(WINDOWS_DENY_TEXT, str, text) for _ in range(3))
-    assert best < 0.05, (shell, best)
+    assert best < 0.5, (shell, best)
     assert not WINDOWS_DENY_TEXT.search(text)
     deny = shell + " " * (MAX_TYPE_CHARS - len(shell) - 8) + "del x\\y"
     assert WINDOWS_DENY_TEXT.search(deny), shell

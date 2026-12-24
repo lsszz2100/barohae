@@ -12,6 +12,7 @@ KINDS = {
     50000: "button", 50002: "checkbox", 50003: "combobox", 50004: "field", 50005: "link", 50007: "item",
     50011: "menuitem", 50013: "radio", 50019: "tab", 50031: "button", 50024: "item",
 }  # fmt: skip
+ITEMS = "Clickable items (name, centre x y): "
 BUDGET_S = 0.4
 SLOW_S = 1.0
 PAUSE_S = 60
@@ -42,6 +43,7 @@ class ScreenReader:
     def __init__(self) -> None:
         self.thread = ThreadPoolExecutor(1, thread_name_prefix="elements")
         self.busy = None
+        self.last: tuple[float, int, list] = (0.0, 0, [])
         self.slow: dict[int, float] = {}
         self.api = None
         self.thread.submit(self._open)
@@ -85,9 +87,20 @@ class ScreenReader:
             pass
         if time.monotonic() - start > SLOW_S:
             self.slow[hwnd] = time.monotonic()
+        self.last = (time.monotonic(), hwnd, found)
         return found
 
-    async def read(self, hwnd: int | None) -> list[tuple[int, str, tuple[int, int, int, int]]]:
+    def glance(self, hwnd: int | None) -> None:
+        """Read ahead, for a request that is being spoken."""
+        if hwnd and not (self.busy and not self.busy.done()) and time.monotonic() - self.slow.get(hwnd, -PAUSE_S) >= PAUSE_S:
+            self.busy = self.thread.submit(self._read, hwnd)
+
+    async def read(self, hwnd: int | None, recent_s: float = 0) -> list[tuple[int, str, tuple[int, int, int, int]]]:
+        if hwnd and self.busy and not self.busy.done() and recent_s:
+            await asyncio.wait([asyncio.wrap_future(self.busy)], timeout=BUDGET_S)
+        when, window, found = self.last
+        if hwnd and window == hwnd and time.monotonic() - when < recent_s:
+            return found
         if not hwnd or (self.busy and not self.busy.done()):
             return []
         if time.monotonic() - self.slow.get(hwnd, -PAUSE_S) < PAUSE_S:

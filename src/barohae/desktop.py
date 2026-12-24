@@ -14,9 +14,9 @@ import threading
 import time
 
 WIDGET_TITLE = "바로해 Barohae"
-SIZES = {"panel": (400, 212), "settings": (400, 470)}  # at 100 % scaling
+SIZES = {"panel": (320, 138), "settings": (320, 392)}  # at 100 % scaling
 MARGIN = 10
-CORNER = 44
+CORNER = 36
 WINDOWS = sys.platform == "win32"
 
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
@@ -31,6 +31,7 @@ if WINDOWS:
     _u = ctypes.WinDLL("user32", use_last_error=True)
     _k = ctypes.WinDLL("kernel32", use_last_error=True)
     _g = ctypes.WinDLL("gdi32", use_last_error=True)
+    _d = ctypes.WinDLL("dwmapi")
     _ENUM = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     _MON = ctypes.WINFUNCTYPE(w.BOOL, w.HMONITOR, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
 
@@ -281,6 +282,7 @@ class Desktop:
         if not WINDOWS or not hwnd or view not in SIZES:
             return
         self.view = view
+        self._hide_frame(hwnd)
         scale = (_u.GetDpiForWindow(hwnd) or 96) / 96
         width, height = (round(v * scale) for v in SIZES[view])
         level = HWND_TOPMOST if self.pinned else HWND_NOTOPMOST
@@ -299,6 +301,11 @@ class Desktop:
             if (page.right - page.left, page.bottom - page.top) == (width, height):
                 break
         self._cut(hwnd, round(CORNER * scale))
+
+    def _hide_frame(self, hwnd) -> None:
+        """Windows draws a border and a shadow for the whole window, also where it is cut away."""
+        for attribute, value in ((2, 1), (33, 1), (34, 0xFFFFFFFE)):  # frame drawing off; Windows 11: corners, border
+            _d.DwmSetWindowAttribute(w.HWND(hwnd), attribute, ctypes.byref(w.DWORD(value)), 4)
 
     def _cut(self, hwnd, corner: int) -> None:
         outer, page = _rect(hwnd), _page(hwnd)

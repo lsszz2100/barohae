@@ -67,6 +67,10 @@ class App:
         self.tasks.stop()
         return {}
 
+    def glance(self, body: dict) -> dict:
+        self.tasks.glance()
+        return {}
+
     def confirm(self, body: dict) -> dict:
         self.tasks.answer(body.get("id"), body.get("answer") is True)
         return {}
@@ -156,6 +160,9 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return True
         self.close_connection = True
+        length = self.headers.get("Content-Length") or "0"
+        if length.isdigit() and int(length) <= 65536:
+            self.rfile.read(int(length))  # closing with unread data would cut off the answer
         self._json(403, {"error": "허용되지 않은 출처입니다."})
         return False
 
@@ -203,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         actions = {
             "/api/run": self.app.run, "/api/stop": self.app.stop, "/api/confirm": self.app.confirm,
             "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login,
-            "/api/forget": self.app.forget, "/api/window": self.app.window,
+            "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/window": self.app.window,
         }  # fmt: skip
         if path not in actions:
             self._json(404, {"error": "not found"})

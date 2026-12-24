@@ -5,6 +5,8 @@ Each one signs in by itself; Barohae never reads their tokens. They get no tools
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import queue
@@ -17,6 +19,10 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from PIL import Image, ImageChops
+
+from .elements import ITEMS
+from .memory import Memory
 from .paths import data_dir, work_dir
 from .settings import KEY_ENV
 
@@ -106,6 +112,74 @@ def split_messages(messages: list[dict]) -> tuple[str, list[tuple[str, str]]]:
     return "\n\n".join(system), parts
 
 
+def same_screen(before: str, after: str) -> bool:
+    """Two base64 screenshots show the same thing, apart from a few pixels of image noise."""
+    if before == after:
+        return True
+    try:
+        a, b = (Image.open(io.BytesIO(base64.b64decode(data))).convert("L") for data in (before, after))
+    except (OSError, ValueError):
+        return False
+    if a.size != b.size:
+        return False
+    changed = ImageChops.difference(a, b).histogram()
+    return sum(changed[24:]) < 12
+
+
+class Session:
+    """What one AI conversation has already been told, so nothing is sent twice."""
+
+    FULL_LIST_EVERY = 8
+
+    def __init__(self) -> None:
+        self.system = ""
+        self.turns = 0
+        self.known = -1  # number of remembered tasks it has heard of; -1: none told yet
+        self.screen = ""
+        self.items: list[str] = []
+        self.partial = 0  # lists in a row that only named changes
+
+    def _changed_items(self, text: str) -> str:
+        """Replace the list of clickable items by what changed in it, when that is much shorter."""
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            if not line.startswith(ITEMS):
+                continue
+            items, before = line[len(ITEMS) :].split("; "), self.items
+            new = [item for item in items if item not in set(before)]
+            gone = [item for item in before if item not in set(items)]
+            self.items = items
+            if not before or self.partial >= self.FULL_LIST_EVERY or len(new) + len(gone) > len(items) // 2:
+                self.partial = 0
+                continue
+            self.partial += 1
+            lines[i] = "Clickable items: as listed before"
+            lines[i] += f"; new: {'; '.join(new)}" if new else ""
+            lines[i] += f"; gone: {'; '.join(gone)}" if gone else ""
+        return "\n".join(lines)
+
+    def parts(self, system: str, parts: list[tuple[str, str]], memory: Memory) -> list[tuple[str, str]]:
+        """The message with only what is new to this conversation."""
+        out: list[tuple[str, str]] = []
+        if system != self.system:
+            out.append(("text", f"Operating instructions:\n{system}"))
+            self.system = system
+        if news := memory.news(self.known, self):
+            out.append(("text", news))
+        self.known = len(memory.entries)
+        images = [data for kind, data in parts if kind != "text"]
+        unchanged = len(images) == 1 and bool(self.screen) and same_screen(self.screen, images[0])
+        for kind, data in parts:
+            if kind != "text" and unchanged:
+                out.append(("text", "(The screen looks exactly as in the last screenshot you were given.)"))
+            else:
+                out.append((kind, self._changed_items(data) if kind == "text" else data))
+        if images and not unchanged:
+            self.screen = images[0] if len(images) == 1 else ""
+        self.turns += 1
+        return out
+
+
 class Process:
     """A program that talks in JSON lines."""
 
@@ -117,6 +191,7 @@ class Process:
         )  # fmt: skip
         self.lines: queue.Queue[str | None] = queue.Queue()
         self.noise = ""
+        self.writing = threading.Lock()
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
@@ -131,8 +206,9 @@ class Process:
     def send(self, message: dict) -> None:
         assert self.proc.stdin is not None
         try:
-            self.proc.stdin.write(json.dumps(message) + "\n")
-            self.proc.stdin.flush()
+            with self.writing:
+                self.proc.stdin.write(json.dumps(message) + "\n")
+                self.proc.stdin.flush()
         except (OSError, ValueError) as exc:
             self.close()
             raise RuntimeError(f"AI 연결이 끊겼습니다: {exc}") from None
@@ -165,8 +241,7 @@ class ClaudeSession(Process):
             "--include-partial-messages", "--strict-mcp-config", "--setting-sources", "", "--tools", "",
             "--no-session-persistence", "--disable-slash-commands", "--system-prompt", PLANNER,
         ])  # fmt: skip
-        self.system = ""
-        self.turns = 0
+        self.told = Session()
 
     def ask(self, content: list[dict], on_text: OnText = None, timeout: float = 60) -> str:
         self.send({"type": "user", "message": {"role": "user", "content": content}})
@@ -190,8 +265,9 @@ class Claude:
     TIDY_TURNS = 12
     MAX_TURNS = 40
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, memory: Memory) -> None:
         self.model = model
+        self.memory = memory
         self.lock = threading.Lock()
         self.current: ClaudeSession | None = None
         self.spare: ClaudeSession | None = None
@@ -217,6 +293,9 @@ class Claude:
         if self.closed and session:
             session.close()
 
+    def session(self) -> Session | None:
+        return self.current.told if self.current else None
+
     def interrupt(self) -> None:
         """End the reply being written, so the next request does not wait for it."""
         session = self.current
@@ -233,7 +312,7 @@ class Claude:
         """Between tasks: move a long conversation to the spare, so no request has to wait for it."""
         with self.lock:
             old, new = self.current, self.spare
-            if not old or not new or not new.alive() or old.turns < self.TIDY_TURNS:
+            if not old or not new or not new.alive() or old.told.turns < self.TIDY_TURNS:
                 return
             self.current, self.spare = new, None
         try:
@@ -245,15 +324,9 @@ class Claude:
 
     def ask(self, messages: list[dict], on_text: OnText = None) -> str:
         system, parts = split_messages(messages)
-        content = [
-            {"type": "text", "text": data}
-            if kind == "text"
-            else {"type": "image", "source": {"type": "base64", "media_type": kind, "data": data}}
-            for kind, data in parts
-        ]
         with self.lock:
             session = self.current
-            if session is None or not session.alive() or session.turns >= self.MAX_TURNS:
+            if session is None or not session.alive() or session.told.turns >= self.MAX_TURNS:
                 if self.spare is None and self.warming:
                     self.warming.join(60)
                 if session:
@@ -261,13 +334,15 @@ class Claude:
                 session, self.spare = self.spare or ClaudeSession(self.model), None
                 self.current = session
                 self.warm()
+            content = [
+                {"type": "text", "text": data}
+                if kind == "text"
+                else {"type": "image", "source": {"type": "base64", "media_type": kind, "data": data}}
+                for kind, data in session.told.parts(system, parts, self.memory)
+            ]
             if self.notes:
                 content.insert(0, {"type": "text", "text": f"Your notes from earlier in this conversation:\n{self.notes}"})
                 self.notes = ""
-            session.turns += 1
-            if system != session.system:
-                content.insert(0, {"type": "text", "text": f"Operating instructions:\n{system}"})
-                session.system = system
             return session.ask(content, on_text)
 
     def close(self) -> None:
@@ -305,17 +380,26 @@ class RpcProcess(Process):
 
 
 class RpcAI:
-    def __init__(self, model: str) -> None:
+    """One conversation is kept across tasks: the vendor then reads its beginning from a cache."""
+
+    TIDY_TURNS = 16
+    MAX_TURNS = 40
+
+    def __init__(self, model: str, memory: Memory) -> None:
         self.model = model
+        self.memory = memory
         self.lock = threading.Lock()
         self.process: RpcProcess | None = None
+        self.talk = ""  # id of the conversation
+        self.turn = ""  # id of the reply being written
+        self.told = Session()
 
     def start(self) -> RpcProcess:
         raise NotImplementedError
 
     def _ensure(self) -> RpcProcess:
         if self.process is None or not self.process.alive():
-            self.process = self.start()
+            self.process, self.talk = self.start(), ""
         return self.process
 
     def warm(self) -> None:
@@ -332,10 +416,22 @@ class RpcAI:
         return self.process is not None and self.process.alive()
 
     def tidy(self) -> None:
-        pass
+        """Between tasks: leave a long conversation. The next one gets the list of what was done."""
+        with self.lock:
+            if self.told.turns >= self.TIDY_TURNS:
+                self.talk = ""
+
+    def session(self) -> Session | None:
+        return self.told
 
     def interrupt(self) -> None:
-        pass
+        process, turn = self.process, self.turn
+        if process and turn and process.alive():
+            message = {"threadId": self.talk, "turnId": turn}
+            try:
+                process.send({"jsonrpc": "2.0", "id": "stop", "method": "turn/interrupt", "params": message})
+            except RuntimeError:
+                pass
 
     def close(self) -> None:
         if self.process:
@@ -382,22 +478,26 @@ class Codex(RpcAI):
 
     def ask(self, messages: list[dict], on_text: OnText = None) -> str:
         system, parts = split_messages(messages)
-        items = [
-            {"type": "text", "text": data, "text_elements": []}
-            if kind == "text"
-            else {"type": "image", "url": f"data:{kind};base64,{data}"}
-            for kind, data in parts
-        ]
         text: list[str] = []
         end: dict = {}
 
         with self.lock:
             process = self._ensure()
-            thread = process.request("thread/start", {
-                "baseInstructions": f"{PLANNER}\n\n{system}", "sandbox": "read-only", "approvalPolicy": "never",
-                "ephemeral": True, "cwd": str(work_dir()), "config": {"web_search": "disabled"},
-                **({"model": self.model} if self.model else {}),
-            }, 30)["thread"]["id"]  # fmt: skip
+            if not self.talk or self.told.turns >= self.MAX_TURNS or system != self.told.system:
+                self.told = Session()
+                self.told.system = system
+                self.talk = process.request("thread/start", {
+                    "baseInstructions": f"{PLANNER}\n\n{system}", "sandbox": "read-only", "approvalPolicy": "never",
+                    "ephemeral": True, "cwd": str(work_dir()), "config": {"web_search": "disabled"},
+                    **({"model": self.model} if self.model else {}),
+                }, 30)["thread"]["id"]  # fmt: skip
+            thread = self.talk
+            items = [
+                {"type": "text", "text": data, "text_elements": []}
+                if kind == "text"
+                else {"type": "image", "url": f"data:{kind};base64,{data}"}
+                for kind, data in self.told.parts(system, parts, self.memory)
+            ]
 
             def on_event(message: dict) -> None:
                 params = message.get("params") or {}
@@ -412,10 +512,12 @@ class Codex(RpcAI):
                 elif message["method"] == "turn/completed":
                     end.update(params)
 
-            process.request("turn/start", {"threadId": thread, "input": items, "effort": "low"}, 30, on_event)
+            started = process.request("turn/start", {"threadId": thread, "input": items, "effort": "low"}, 30, on_event)
+            self.turn = (started.get("turn") or {}).get("id") or ""
             if not end:
                 done = lambda m: m.get("method") == "turn/completed" and m["params"].get("threadId") == thread  # noqa: E731
                 end.update(process.wait(done, 90, on_event))
+        self.turn = ""
         turn = end.get("turn") or {}
         if turn.get("status") == "failed":
             raise RuntimeError(cli_error(str((turn.get("error") or {}).get("message"))))
@@ -423,22 +525,15 @@ class Codex(RpcAI):
 
 
 class Gemini(RpcAI):
-    MAX_TURNS = 15
-
     def start(self) -> RpcProcess:
         model = ["-m", self.model] if self.model else []
         process = RpcProcess("gemini", ["--acp", "--skip-trust", "-e", "none", *model])
         capabilities = {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False}
         process.request("initialize", {"protocolVersion": 1, "clientCapabilities": capabilities}, 60)
-        self.session, self.turns, self.system = "", 0, ""
         return process
 
     def ask(self, messages: list[dict], on_text: OnText = None) -> str:
         system, parts = split_messages(messages)
-        prompt = [
-            {"type": "text", "text": data} if kind == "text" else {"type": "image", "mimeType": kind, "data": data}
-            for kind, data in parts
-        ]
         text: list[str] = []
 
         def on_event(message: dict) -> None:
@@ -450,14 +545,14 @@ class Gemini(RpcAI):
 
         with self.lock:
             process = self._ensure()
-            if not self.session or self.turns >= self.MAX_TURNS:
+            if not self.talk or self.told.turns >= self.MAX_TURNS:
                 started = process.request("session/new", {"cwd": str(work_dir()), "mcpServers": []}, 60)
-                self.session, self.turns, self.system = started["sessionId"], 0, ""
-            self.turns += 1
-            if system != self.system:
-                prompt.insert(0, {"type": "text", "text": f"{PLANNER}\n\nOperating instructions:\n{system}"})
-                self.system = system
-            process.request("session/prompt", {"sessionId": self.session, "prompt": prompt}, 90, on_event)
+                self.talk, self.told = started["sessionId"], Session()
+            prompt = [
+                {"type": "text", "text": data} if kind == "text" else {"type": "image", "mimeType": kind, "data": data}
+                for kind, data in self.told.parts(f"{PLANNER}\n\n{system}", parts, self.memory)
+            ]
+            process.request("session/prompt", {"sessionId": self.talk, "prompt": prompt}, 90, on_event)
         return "".join(text)
 
 
@@ -467,7 +562,8 @@ KINDS = {"claude": Claude, "gpt": Codex, "gemini": Gemini}
 class CliAIs:
     """The program in use. Choosing another AI or model stops the old one."""
 
-    def __init__(self) -> None:
+    def __init__(self, memory: Memory) -> None:
+        self.memory = memory
         self.lock = threading.Lock()
         self.current: tuple[str, str] | None = None
         self.ai: Claude | Codex | Gemini | None = None
@@ -477,7 +573,7 @@ class CliAIs:
             if self.current != (name, model):
                 if self.ai:
                     self.ai.close()
-                self.ai, self.current = KINDS[name](model), (name, model)
+                self.ai, self.current = KINDS[name](model, self.memory), (name, model)
                 self.ai.warm()
             return self.ai
 

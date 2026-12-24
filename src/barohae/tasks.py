@@ -107,7 +107,8 @@ class Tasks:
         self.desktop = desktop
         self.bridge = bridge
         self.token = secrets.token_urlsafe(24)  # only our own runner may use the signed-in AI
-        self.ais = CliAIs()
+        self.memory = Memory()
+        self.ais = CliAIs(self.memory)
         self.changed = threading.Condition()
         self.one = threading.Lock()  # one start or stop at a time
         self.warming = threading.Lock()
@@ -122,7 +123,6 @@ class Tasks:
         self.late = ""  # said while a task ran and not yet taken by it
         self.worker: Worker | None = None
         self.spare: Worker | None = None
-        self.memory = Memory()
 
     def warm(self) -> None:
         """Have two loaded runners (one is a spare for after a forced stop) and the AI's program running."""
@@ -214,6 +214,8 @@ class Tasks:
 
     def _remember(self) -> None:
         self.entry.result = self.reply.text
+        if self.entry.by is not None and self.ais.ai:
+            self.entry.by = self.ais.ai.session()
         self.memory.add(self.entry)
 
     def start(self, texts: list[str], live: bool = True) -> int:
@@ -228,7 +230,7 @@ class Tasks:
             if todo:
                 self._instant(todo)
             else:
-                self._run(text, live)
+                self._run(text, live, [t for t in texts if t != text][:2])
             self.bump()
             return self.id
 
@@ -243,7 +245,7 @@ class Tasks:
             self.reply.text = str(exc)
         self._remember()
 
-    def _run(self, text: str, live: bool) -> None:
+    def _run(self, text: str, live: bool, heard: list[str]) -> None:
         name = self.settings.active
         method, model = self.settings.method(name), self.settings.model(name)
         job = {
@@ -261,8 +263,10 @@ class Tasks:
                 provider=f"openai-compatible:{name}", bridge=self.bridge, key_env="OPENAI_COMPATIBLE_API_KEY",
                 key=self.token,
             )  # fmt: skip
-        job["earlier"] = self.memory.text()
-        job["has_session"] = method == "cli" and name != "gpt"  # it keeps what it was told on the first turn
+        job["has_session"] = method == "cli"
+        job["earlier"] = "" if method == "cli" else self.memory.text()  # a session tracks what it was told itself
+        job["heard"] = heard
+        self.entry.by = self if method == "cli" else None  # becomes the session itself when the task ends
         if live:
             self.desktop.focus_target()
         if not self.worker or not self.worker.alive():
@@ -270,6 +274,11 @@ class Tasks:
         self.running = True
         if not self.worker or not self.worker.tell({"run": job}):
             self.running, self.reply.text = False, "실행하지 못했습니다. 다시 말씀해 주세요."
+
+    def glance(self) -> None:
+        """The user started to speak or type: look at the screen now, so the request does not have to wait for it."""
+        if self.worker and not self.running:
+            self.worker.tell({"glance": self.desktop.target_display(), "window": self.desktop.target})
 
     def answer(self, number: int, ok: bool) -> None:
         asked, self.question = self.question, None

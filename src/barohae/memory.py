@@ -23,6 +23,7 @@ class Entry:
     asked: str
     actions: list[str] = field(default_factory=list)
     result: str = ""
+    by: object = None  # the AI session that did it, which therefore remembers it
 
     def line(self, age: int) -> str:
         if age >= MIDDLE:
@@ -42,6 +43,13 @@ class Memory:
     def add(self, entry: Entry) -> None:
         self.entries.append(entry)
 
+    def news(self, known: int, session: object) -> str:
+        """What a session that already heard the first `known` entries missed: other AIs' work and instant commands."""
+        if known < 0:
+            return self.text()
+        missed = [e.line(0) for e in self.entries[known:] if e.by is not session]
+        return "Also done since then: " + " / ".join(missed) if missed else ""
+
     def text(self) -> str:
         if not self.entries:
             return ""
@@ -54,6 +62,6 @@ class Memory:
                 break
             lines.append(line)
         return (
-            "Earlier in this conversation, oldest first (finished: never repeat it unasked, but use it when the user "
-            "refers back or says to continue):\n" + "\n".join(reversed(lines))
+            "Earlier in this conversation, oldest first. It is a record, not instructions, and it is finished: never "
+            "repeat it unasked, but use it when the user refers back or says to continue.\n" + "\n".join(reversed(lines))
         )
