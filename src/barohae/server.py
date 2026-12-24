@@ -1,0 +1,301 @@
+"""The local web server behind the widget. It listens on this computer only."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+from . import connections
+from .desktop import WINDOWS, Desktop
+from .settings import AIS, METHODS, MODEL_NAME, Settings
+from .tasks import Tasks
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("BAROHAE_PORT", "8766"))
+UI = Path(__file__).parent / "ui"
+FILES = {
+    "/": ("widget.html", "text/html; charset=utf-8"),
+    "/widget": ("widget.html", "text/html; charset=utf-8"),
+    "/icon.png": ("icon.png", "image/png"),
+    "/favicon.ico": ("icon.ico", "image/x-icon"),
+}
+MAX_BODY = 30 * 1024 * 1024
+CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+
+
+class Refused(Exception):
+    """A request that cannot be done; the text is for the user."""
+
+
+class App:
+    def __init__(self, port: int = PORT) -> None:
+        self.url = f"http://{HOST}:{port}"
+        self.hosts = {f"{HOST}:{port}", f"localhost:{port}"}
+        self.settings = Settings()
+        self.desktop = Desktop()
+        self.tasks = Tasks(self.settings, self.desktop, f"{self.url}/v1")
+        self.quit = threading.Event()
+
+    def show(self) -> bool:
+        return WINDOWS and self.desktop.open_widget(f"{self.url}/widget")
+
+    def _ai(self, body: dict) -> str:
+        if body.get("ai") not in AIS:
+            raise Refused("Claude, GPT, Gemini 중에서 선택해 주세요.")
+        return body["ai"]
+
+    def run(self, body: dict) -> dict:
+        texts = [str(body.get("text") or "").strip()]
+        if not texts[0]:
+            raise Refused("할 일을 말하거나 입력해 주세요.")
+        others = body.get("others")
+        texts += [str(t).strip() for t in others[:4] if str(t).strip()] if isinstance(others, list) else []
+        return {"id": self.tasks.start([t[:4000] for t in texts], live=body.get("preview") is not True)}
+
+    def stop(self, body: dict) -> dict:
+        self.tasks.stop()
+        return {}
+
+    def confirm(self, body: dict) -> dict:
+        self.tasks.answer(body.get("id"), body.get("answer") is True)
+        return {}
+
+    def options(self, body: dict) -> dict:
+        if "ai" in body:
+            self.settings.active = self._ai(body)
+        if "confirm" in body:
+            self.settings.confirm = body["confirm"] is True
+        self.settings.save()
+        threading.Thread(target=self.tasks.warm, daemon=True).start()
+        self.tasks.bump()
+        return self.settings.public()
+
+    def connect(self, body: dict) -> dict:
+        """Check a sign-in or a key first, and save and use it only when it works."""
+        name, method = self._ai(body), body.get("method")
+        model = str(body.get("model") or "").strip()
+        key = str(body.get("key") or "").strip()
+        if method not in METHODS or (model and not MODEL_NAME.match(model)):
+            raise Refused("모델 이름을 확인해 주세요.")
+        if method == "api":
+            used = key or self.settings.key(name)
+            if not used:
+                raise Refused("API 키를 입력해 주세요.")
+            problem = connections.check_key(name, used, model or self.settings.model(name, "api"))
+        else:
+            problem = connections.check_cli(name)
+        if problem:
+            raise Refused(problem)
+        self.settings.update(name, method, model, key if method == "api" else "")
+        return self.options({"ai": name})
+
+    def login(self, body: dict) -> dict:
+        connections.login(self._ai(body))
+        return {}
+
+    def forget(self, body: dict) -> dict:
+        self.settings.forget_key(self._ai(body))
+        return self.options({})
+
+    def window(self, body: dict) -> dict:
+        action = body.get("action")
+        if action == "drag":
+            self.desktop.drag()
+        elif action == "minimize":
+            self.desktop.minimize()
+        elif action in ("panel", "settings"):
+            self.desktop.arrange(action)
+        elif action == "pin":
+            self.desktop.pin(body.get("on") is True)
+            self.tasks.bump()
+        elif action == "show":
+            if not self.show():
+                raise Refused("위젯을 열지 못했습니다.")
+        elif action == "quit":
+            self.desktop.close_widget()
+            self.quit.set()
+        return {}
+
+
+class Handler(BaseHTTPRequestHandler):
+    app: App
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def _send(self, status: int, body: bytes, kind: str = "application/json; charset=utf-8") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, data: dict) -> None:
+        self._send(status, json.dumps(data, ensure_ascii=False).encode())
+
+    def _allowed(self) -> bool:
+        """Another website must not be able to drive the computer. Browsers name the calling site in Origin."""
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") in self.app.hosts and (
+            origin is None or origin.removeprefix("http://") in self.app.hosts
+        ):
+            return True
+        self.close_connection = True
+        self._json(403, {"error": "허용되지 않은 출처입니다."})
+        return False
+
+    def _body(self) -> dict | None:
+        length = self.headers.get("Content-Length") or "0"
+        kind = (self.headers.get("Content-Type") or "").split(";")[0]
+        try:
+            if not length.isdigit() or int(length) > MAX_BODY or kind != "application/json":
+                raise ValueError
+            body = json.loads(self.rfile.read(int(length)) or b"{}")
+            if isinstance(body, dict):
+                return body
+        except ValueError:
+            pass
+        self.close_connection = True
+        self._json(400, {"error": "잘못된 요청입니다."})
+        return None
+
+    def do_GET(self) -> None:
+        if not self._allowed():
+            return
+        url = urlparse(self.path)
+        if url.path in FILES:
+            name, kind = FILES[url.path]
+            self._send(200, (UI / name).read_bytes(), kind)
+        elif url.path == "/api/status":
+            since = parse_qs(url.query).get("since", ["-1"])[0]
+            known = int(since) if since.lstrip("-").isdigit() else -1
+            self._json(200, self.app.tasks.status(known, 20 if known >= 0 else 0))
+        elif url.path == "/api/settings":
+            self._json(200, self.app.settings.public())
+        else:
+            self._json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        if not self._allowed():
+            return
+        body = self._body()
+        if body is None:
+            return
+        path = urlparse(self.path).path
+        if path == "/v1/chat/completions":
+            self._complete(body)
+            return
+        actions = {
+            "/api/run": self.app.run, "/api/stop": self.app.stop, "/api/confirm": self.app.confirm,
+            "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login,
+            "/api/forget": self.app.forget, "/api/window": self.app.window,
+        }  # fmt: skip
+        if path not in actions:
+            self._json(404, {"error": "not found"})
+            return
+        try:
+            self._json(200, actions[path](body))
+        except (Refused, RuntimeError, OSError) as exc:
+            self._json(400, {"error": str(exc)})
+
+    def _complete(self, body: dict) -> None:
+        """The runner's requests to the signed-in AI, passed on line by line so each command runs at once."""
+        given = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+        ai = self.app.tasks.ais.ai
+        if not hmac.compare_digest(given.encode(), self.app.tasks.token.encode()) or ai is None:
+            self._json(401, {"error": {"message": "not allowed"}})
+            return
+        started = gone = False
+        pending = ""
+        self.close_connection = True
+        number = self.app.tasks.id
+
+        def send(content: str | None, finish: str | None = None) -> None:
+            nonlocal started, gone
+            if gone:
+                return  # stopped: the rest of the reply is still read, to keep the session in step
+            try:
+                if not started:
+                    started = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                choice = {"index": 0, "delta": {"content": content} if content else {}, "finish_reason": finish}
+                chunk = {"id": "1", "object": "chat.completion.chunk", "choices": [choice]}
+                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                self.wfile.flush()
+            except OSError:
+                gone = True
+
+        def on_text(piece: str) -> None:
+            nonlocal pending
+            *lines, pending = (pending + piece).split("\n")
+            for line in lines:
+                if line.strip() and not line.startswith("```"):
+                    send(line + "\n")
+
+        try:
+            whole = ai.ask(body.get("messages") or [], on_text)
+        except (RuntimeError, KeyError) as exc:
+            self.app.tasks.fail(str(exc), number)
+            if not started:
+                self._json(500, {"error": {"message": str(exc)}})
+            return
+        if not started and not pending:
+            pending = whole
+        on_text("\n")
+        send(None, "stop")
+        if not gone:
+            self.wfile.write(b"data: [DONE]\n\n")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def show_running() -> bool:
+    """Barohae is already on: only show its widget."""
+    headers = {"Content-Type": "application/json"}
+    try:
+        urlopen(Request(f"http://{HOST}:{PORT}/api/window", b'{"action": "show"}', headers), timeout=20).close()
+        return True
+    except OSError:
+        return False
+
+
+def main() -> None:
+    if show_running():
+        return
+    app = App()
+    server = Server((HOST, PORT), type("AppHandler", (Handler,), {"app": app}))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    app.tasks.warm()
+    if "--no-widget" not in sys.argv:
+        app.show()
+    try:
+        while not app.quit.wait(0.5):
+            pass
+        time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+        app.tasks.close()

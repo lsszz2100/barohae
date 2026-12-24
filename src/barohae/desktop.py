@@ -1,0 +1,338 @@
+"""The widget window, the window the user was working in, and quick keys for it (Windows).
+
+Clicking the widget gives it the keyboard. `Desktop` remembers the window that was in front before, so a task's
+keys go there and its screenshot shows the right monitor.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+import threading
+import time
+
+WIDGET_TITLE = "바로해 Barohae"
+SIZES = {"panel": (400, 212), "settings": (400, 470)}  # at 100 % scaling
+MARGIN = 10
+CORNER = 44
+WINDOWS = sys.platform == "win32"
+
+HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x1, 0x2, 0x10, 0x40
+WM_CLOSE, SW_MINIMIZE, SW_RESTORE, VK_LBUTTON = 0x10, 6, 9, 0x01
+_SHELL = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "XamlExplorerHostIslandWindow"}
+
+if WINDOWS:
+    import winreg
+    from ctypes import wintypes as w
+
+    _u = ctypes.WinDLL("user32", use_last_error=True)
+    _k = ctypes.WinDLL("kernel32", use_last_error=True)
+    _g = ctypes.WinDLL("gdi32", use_last_error=True)
+    _ENUM = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    _MON = ctypes.WINFUNCTYPE(w.BOOL, w.HMONITOR, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
+
+    class _MonitorInfo(ctypes.Structure):
+        _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
+
+    _u.GetForegroundWindow.restype = w.HWND
+    for _name, _args in {
+        "EnumWindows": [_ENUM, w.LPARAM],
+        "IsWindow": [w.HWND],
+        "IsWindowVisible": [w.HWND],
+        "IsIconic": [w.HWND],
+        "ShowWindow": [w.HWND, ctypes.c_int],
+        "SetForegroundWindow": [w.HWND],
+        "BringWindowToTop": [w.HWND],
+        "GetWindowTextW": [w.HWND, w.LPWSTR, ctypes.c_int],
+        "GetClassNameW": [w.HWND, w.LPWSTR, ctypes.c_int],
+        "GetWindowThreadProcessId": [w.HWND, ctypes.POINTER(w.DWORD)],
+        "AttachThreadInput": [w.DWORD, w.DWORD, w.BOOL],
+        "SetWindowPos": [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT],
+        "MonitorFromWindow": [w.HWND, w.DWORD],
+        "GetMonitorInfoW": [w.HMONITOR, ctypes.POINTER(_MonitorInfo)],
+        "EnumDisplayMonitors": [w.HDC, ctypes.POINTER(w.RECT), _MON, w.LPARAM],
+        "GetDpiForWindow": [w.HWND],
+        "GetCursorPos": [ctypes.POINTER(w.POINT)],
+        "GetWindowRect": [w.HWND, ctypes.POINTER(w.RECT)],
+        "EnumChildWindows": [w.HWND, _ENUM, w.LPARAM],
+        "SetWindowRgn": [w.HWND, w.HANDLE, w.BOOL],
+        "PostMessageW": [w.HWND, w.UINT, w.WPARAM, w.LPARAM],
+        "GetAsyncKeyState": [ctypes.c_int],
+    }.items():
+        getattr(_u, _name).argtypes = _args
+    _u.MonitorFromWindow.restype = w.HMONITOR
+    _u.GetAsyncKeyState.restype = ctypes.c_short
+    _g.CreateRoundRectRgn.restype = w.HANDLE
+    _k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    _k.OpenProcess.restype = w.HANDLE
+    _k.CloseHandle.argtypes = [w.HANDLE]
+    _k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+
+
+def _text(fn, hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    fn(hwnd, buf, 256)
+    return buf.value
+
+
+def _exe(hwnd) -> str:
+    pid = w.DWORD()
+    _u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    handle = _k.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), w.DWORD(1024)
+        _k.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+        return os.path.basename(buf.value).lower()
+    finally:
+        _k.CloseHandle(handle)
+
+
+def _rect(hwnd):
+    rect = w.RECT()
+    _u.GetWindowRect(hwnd, ctypes.byref(rect))
+    return rect
+
+
+def _page(hwnd):
+    """The web page inside the widget's window: the window without its title bar and borders."""
+    found = []
+
+    def look(child, _):
+        if _text(_u.GetClassNameW, child) == "Chrome_RenderWidgetHostHWND":
+            found.append(child)
+        return not found
+
+    _u.EnumChildWindows(hwnd, _ENUM(look), 0)
+    return _rect(found[0] if found else hwnd)
+
+
+def _windows() -> list:
+    """Visible top-level windows, front to back."""
+    found = []
+
+    def add(hwnd, _):
+        if _u.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    _u.EnumWindows(_ENUM(add), 0)
+    return found
+
+
+def _monitor(handle) -> _MonitorInfo:
+    info = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+    _u.GetMonitorInfoW(handle, ctypes.byref(info))
+    return info
+
+
+def app_path(exe: str) -> str | None:
+    """Full path of an installed app, from the App Paths registry key."""
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            path = winreg.QueryValue(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}").strip('"')
+        except OSError:
+            continue
+        if path:  # the per-user key can exist with no path
+            return path
+    return None
+
+
+class Desktop:
+    def __init__(self) -> None:
+        self.target = None  # the last window in front that is not the widget
+        self.widget = None
+        self.pinned = True
+        self.view = "panel"
+        if WINDOWS:
+            _u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self) -> None:
+        while True:
+            hwnd = _u.GetForegroundWindow()
+            if hwnd and hwnd != self.target and _text(_u.GetClassNameW, hwnd) not in _SHELL:
+                if _text(_u.GetWindowTextW, hwnd) == WIDGET_TITLE:
+                    self.widget = hwnd
+                else:
+                    self.target = hwnd
+            time.sleep(0.15)
+
+    def find_widget(self):
+        if self.widget and _u.IsWindow(self.widget):
+            return self.widget
+        self.widget = next((h for h in _windows() if _text(_u.GetWindowTextW, h) == WIDGET_TITLE), None)
+        return self.widget
+
+    def _focus(self, hwnd) -> bool:
+        front = _u.GetForegroundWindow()
+        if front == hwnd:
+            return True
+        if _u.IsIconic(hwnd):
+            _u.ShowWindow(hwnd, SW_RESTORE)
+        # Windows only lets the thread that has the input change the front window.
+        mine, theirs = _k.GetCurrentThreadId(), _u.GetWindowThreadProcessId(front, None) if front else 0
+        attached = bool(theirs and theirs != mine and _u.AttachThreadInput(mine, theirs, True))
+        _u.BringWindowToTop(hwnd)
+        _u.SetForegroundWindow(hwnd)
+        if attached:
+            _u.AttachThreadInput(mine, theirs, False)
+        time.sleep(0.05)
+        return _u.GetForegroundWindow() == hwnd
+
+    def focus_target(self) -> None:
+        """Give the keyboard back to the user's window if the widget has it."""
+        if WINDOWS and self.target and _u.IsWindow(self.target):
+            if _u.GetForegroundWindow() == self.find_widget():
+                self._focus(self.target)
+
+    def pointer_on_widget(self) -> bool:
+        """The user is clicking the widget, not the window a task works in."""
+        hwnd, point = self.find_widget(), w.POINT()
+        if not hwnd or _u.IsIconic(hwnd):
+            return False
+        _u.GetCursorPos(ctypes.byref(point))
+        rect = _page(hwnd)
+        return rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom
+
+    def front_exe(self) -> str | None:
+        return _exe(self.target) or None if WINDOWS and self.target else None
+
+    def target_display(self) -> int:
+        """Display number of the user's window (main first, then left to right); 0: unknown."""
+        if not (WINDOWS and self.target and _u.IsWindow(self.target)):
+            return 0
+        handles = []
+        _u.EnumDisplayMonitors(None, None, _MON(lambda h, *_: handles.append(h) or True), 0)
+
+        def order(h):
+            info = _monitor(h)
+            return (not info.dwFlags & 1, info.rcMonitor.left, info.rcMonitor.top)
+
+        handles.sort(key=order)
+        here = _u.MonitorFromWindow(self.target, 2)
+        return handles.index(here) + 1 if here in handles else 0
+
+    def launch(self, *, url: str = "", browser: str | None = None, app: str = "") -> None:
+        """Open an https address in a browser, or a known app, and bring it to the front."""
+        exe = app or browser or self.front_exe()
+        path = app_path(exe) if exe in {"chrome.exe", "msedge.exe", "whale.exe"} else None
+        if app:
+            subprocess.Popen([app])
+        elif path:
+            subprocess.Popen([path, url])
+        elif browser:
+            raise RuntimeError("그 브라우저가 설치되어 있지 않습니다.")
+        else:
+            os.startfile(url)
+            return
+        threading.Thread(target=self._raise, args=(exe,), daemon=True).start()
+
+    def _raise(self, exe: str) -> None:
+        time.sleep(0.4)
+        widget = self.find_widget()
+        for hwnd in _windows():
+            if hwnd != widget and _text(_u.GetWindowTextW, hwnd) and _exe(hwnd) == exe:
+                self._focus(hwnd)
+                return
+
+    def press(self, keys: str) -> None:
+        """Press a shortcut in the user's window ("ctrl+w", "volumeup*4")."""
+        from .engine.act.windows import tap
+
+        if not self.target or not _u.IsWindow(self.target):
+            raise RuntimeError("작업할 창을 찾지 못했습니다.")
+        if keys == "minimize":
+            _u.ShowWindow(self.target, SW_MINIMIZE)
+            return
+        combo, _, times = keys.partition("*")
+        if not combo.startswith(("volume", "win+d")) and not self._focus(self.target):
+            raise RuntimeError("창을 앞으로 가져오지 못했습니다.")
+        for _ in range(int(times or 1)):
+            tap(combo.split("+"))
+
+    def open_widget(self, url: str) -> bool:
+        """Show the widget at the top centre of the main monitor."""
+        fresh = not self.find_widget()
+        if fresh:
+            path = app_path("msedge.exe") or app_path("chrome.exe")
+            if not path:
+                return False
+            width, height = SIZES["panel"]
+            subprocess.Popen([path, f"--app={url}", f"--window-size={width},{height}"])
+            deadline = time.monotonic() + 15
+            while not self.find_widget():
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.1)
+            time.sleep(0.3)  # the browser places the window once more after it shows
+        if _u.IsIconic(self.widget):
+            _u.ShowWindow(self.widget, SW_RESTORE)
+        self.arrange("panel" if fresh else self.view, centre=True)
+        return True
+
+    def arrange(self, view: str, centre: bool = False) -> None:
+        """Size the widget for a view and cut away the browser's title bar and borders."""
+        hwnd = self.find_widget()
+        if not WINDOWS or not hwnd or view not in SIZES:
+            return
+        self.view = view
+        scale = (_u.GetDpiForWindow(hwnd) or 96) / 96
+        width, height = (round(v * scale) for v in SIZES[view])
+        level = HWND_TOPMOST if self.pinned else HWND_NOTOPMOST
+        for _ in range(3):  # the browser may answer with a slightly different size
+            outer, page = _rect(hwnd), _page(hwnd)
+            left, top = page.left, page.top
+            if centre:
+                area = _monitor(_u.MonitorFromWindow(None, 1)).rcWork
+                left, top = area.left + (area.right - area.left - width) // 2, area.top + round(MARGIN * scale)
+            extra_w = (outer.right - outer.left) - (page.right - page.left)
+            extra_h = (outer.bottom - outer.top) - (page.bottom - page.top)
+            x, y = left - (page.left - outer.left), top - (page.top - outer.top)
+            _u.SetWindowPos(hwnd, level, x, y, width + extra_w, height + extra_h, SWP_SHOWWINDOW | SWP_NOACTIVATE)
+            time.sleep(0.06)
+            page = _page(hwnd)
+            if (page.right - page.left, page.bottom - page.top) == (width, height):
+                break
+        self._cut(hwnd, round(CORNER * scale))
+
+    def _cut(self, hwnd, corner: int) -> None:
+        outer, page = _rect(hwnd), _page(hwnd)
+        left, top = page.left - outer.left, page.top - outer.top
+        right, bottom = page.right - outer.left, page.bottom - outer.top
+        _u.SetWindowRgn(hwnd, _g.CreateRoundRectRgn(left, top, right + 1, bottom + 1, corner, corner), True)
+
+    def drag(self) -> None:
+        """Move the widget with the pointer until the mouse button is let go."""
+        hwnd = self.find_widget()
+        if not hwnd:
+            return
+        point, start = w.POINT(), _rect(hwnd)
+        _u.GetCursorPos(ctypes.byref(point))
+        dx, dy = start.left - point.x, start.top - point.y
+        deadline = time.monotonic() + 30
+        while _u.GetAsyncKeyState(VK_LBUTTON) < 0 and time.monotonic() < deadline:
+            _u.GetCursorPos(ctypes.byref(point))
+            _u.SetWindowPos(hwnd, None, point.x + dx, point.y + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | 0x4)
+            time.sleep(0.008)
+
+    def minimize(self) -> None:
+        if hwnd := self.find_widget():
+            _u.ShowWindow(hwnd, SW_MINIMIZE)
+
+    def close_widget(self) -> None:
+        if hwnd := self.find_widget():
+            _u.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+    def pin(self, on: bool) -> bool:
+        """Keep the widget above other windows, or let it go behind them."""
+        self.pinned = on
+        hwnd = self.find_widget() if WINDOWS else None
+        if not hwnd:
+            return False
+        level = HWND_TOPMOST if on else HWND_NOTOPMOST
+        return bool(_u.SetWindowPos(hwnd, level, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
