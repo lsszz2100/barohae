@@ -5,6 +5,7 @@ import base64
 import http.client
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageDraw
 
-from barohae import apps, connections, instant, planner, runner, server
+from barohae import apps, connections, durations, instant, lang, planner, runner, server
 from barohae.cli_ai import Session, child_env, cli_error, split_messages
 from barohae.durations import lasting, repeating, time_limit
 from barohae.elements import ITEMS, ScreenReader
@@ -535,7 +536,7 @@ def test_the_microphone_waits_for_the_end_of_the_sentence():
     if not node:
         pytest.skip("needs node")
     page = (server.UI / "widget.html").read_text(encoding="utf-8")
-    words = page[page.index("const norm =") : page.index("\n", page.index("const ENDING"))]
+    words = page[page.index("const norm =") : page.index("const NAMES = {")]
     code = page.partition("/* turn-taking */")[2].partition("/* end turn-taking */")[0]
     script = words + "\n" + code + """
 let now = 0, jobs = [], n = 0;
@@ -1101,3 +1102,178 @@ def test_a_small_reaction_ends_the_task_without_another_turn(monkeypatch, reacts
     began = time.monotonic()
     assert asyncio.run(brain._settle()) is not reacts
     assert (time.monotonic() - began < 0.8) is reacts and bool(brain.feedback) is not reacts
+
+
+def _play(cases):
+    """What the widget does with speech: [[ms, what, text], ...] for each case of [[ms, piece, words], ...]."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs node")
+    page = (server.UI / "widget.html").read_text(encoding="utf-8")
+    words = page[page.index("const norm =") : page.index("const NAMES = {")]
+    code = page.partition("/* turn-taking */")[2].partition("/* end turn-taking */")[0]
+    script = words + code + """
+let now = 0, jobs = [], n = 0;
+globalThis.setTimeout = (f, ms) => { jobs.push({ at: now + ms, f, id: ++n }); return n; };
+globalThis.clearTimeout = (id) => { jobs = jobs.filter((j) => j.id !== id); };
+const until = (t) => { for (;;) { jobs.sort((a, b) => a.at - b.at); if (!jobs[0] || jobs[0].at > t) break; const j = jobs.shift(); now = j.at; j.f(); } now = t; };
+const play = (said) => {
+  now = 0; jobs = []; const log = [];
+  const turn = new Turn({ asked: () => false, show() {}, think() {}, forget() {}, step: (t) => log.push([now, 'step', t]), submit: (t) => log.push([now, 'submit', t]) });
+  for (const [at, id, text] of said) { until(at); turn.hear(id, text, []); }
+  until(60000); return log;
+};
+console.log(JSON.stringify(CASES.map(play)));
+""".replace("CASES", json.dumps(cases))
+    done = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_english_speech_is_taken_step_by_step():
+    simple, steps, pause, name, food, careful, thinking, typed = _play(
+        [
+            [[0, "a", "Open YouTube"]],
+            [[0, "a", "Open Google"], [300, "a", "Open Google and"], [600, "a", "Open Google and go"], [900, "a", "Open Google and go to Reddit"]],
+            [[0, "a", "open notepad and"], [2500, "b", "write hello there"]],
+            [[0, "a", "open rock and roll radio"]],
+            [[0, "a", "search for bread and"], [1500, "a", "search for bread and butter pudding"]],
+            [[0, "a", "send the mail to Alex"]],
+            [[0, "a", "can you tell me what is the"], [3000, "a", "can you tell me what is the cheapest one"]],
+            [[0, "a", "type salt and press on"]],
+        ]
+    )
+    assert simple == [[1200, "submit", "Open YouTube"]]
+    assert steps == [[750, "step", "Open Google"], [2100, "submit", "go to Reddit"]] or steps[0][1:] == ["step", "Open Google"]
+    assert steps[-1][1:] == ["submit", "go to Reddit"] and len(steps) == 2
+    assert pause == [[450, "step", "open notepad"], [3700, "submit", "write hello there"]]
+    assert name == [[1200, "submit", "open rock and roll radio"]]
+    assert food == [[2700, "submit", "search for bread and butter pudding"]]
+    assert careful == [[2000, "submit", "send the mail to Alex"]]
+    assert thinking == [[4200, "submit", "can you tell me what is the cheapest one"]]
+    assert [e[1] for e in typed] == ["submit"]
+
+
+def test_english_words_for_the_widget_itself():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs node")
+    page = (server.UI / "widget.html").read_text(encoding="utf-8")
+    code = page[page.index("const norm =") : page.index("const ENDING")]
+    wanted = {
+        "Quit Barohae": "quit", "okay, turn yourself off please": "quit", "Stop listening.": "mic-off", "turn off the microphone": "mic-off",
+        "Be quiet": "voice-off", "stop talking please": "voice-off", "talk to me again": "voice-on", "Never mind": "stop", "Stop it!": "stop",
+        "go ahead": "yes", "no, don\u2019t": "no", "close the window": None, "turn off the lights": None, "quit Chrome": None,
+        "stop the video": None, "yes": None, "send it": None,
+    }  # fmt: skip
+    code += "const kind = (t) => STOP.test(t) ? 'stop' : own(t) || (YES.test(t) ? 'yes' : NO.test(t) ? 'no' : null);"
+    code += f"console.log(JSON.stringify({json.dumps(list(wanted))}.map((t) => kind(norm(t)))))"
+    done = subprocess.run([node, "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert dict(zip(wanted, json.loads(done.stdout), strict=True)) == wanted
+
+
+def test_every_text_exists_in_both_languages():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("needs node")
+    page = (server.UI / "widget.html").read_text(encoding="utf-8")
+    code = page[page.index("const TEXT = {") : page.index("let lang =")]
+    code += "const keys = (o, at = '') => Object.entries(o).flatMap(([k, v]) => typeof v === 'object' ? keys(v, at + k + '.') : [at + k + ':' + typeof v]);"
+    code += "console.log(JSON.stringify([keys(TEXT.ko), keys(TEXT.en), JSON.stringify(TEXT.en) + Object.values(TEXT.en).join()]))"
+    done = subprocess.run([node, "-e", code], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    korean, english, texts = json.loads(done.stdout)
+    assert korean == english and not re.search("[가-힣]", texts)
+    used = set(re.findall(r"T\('(\w+)'", page)) | set(re.findall(r'data-(?:text|title|hint)="(\w+)"', page))
+    assert used <= {k.partition(":")[0].partition(".")[0] for k in english}
+    page_only = re.sub(r"<script>.*</script>", "", page, flags=re.S).replace("한국어", "")
+    assert not re.search("[가-힣]", re.sub(r"/\*.*?\*/|<!--.*?-->", "", page_only, flags=re.S))
+
+
+@pytest.mark.parametrize(
+    "said, front, wanted",
+    [
+        ("Open YouTube", None, "https://www.youtube.com/"),
+        ("can you please go to gmail for me?", None, "https://mail.google.com/"),
+        ("open Google Maps in Chrome", None, "https://www.google.com/maps"),
+        ("search YouTube for lo-fi beats", None, "https://www.youtube.com/results?search_query=lo-fi+beats"),
+        ("search for cheap flights on Google", None, "https://www.google.com/search?q=cheap+flights"),
+        ("open Chrome and a new blank tab", None, "https://www.google.com/"),
+        ("open a new tab", "chrome.exe", "https://www.google.com/"),
+        ("open a new tab", "winword.exe", None),
+        ("close this tab", "chrome.exe", "ctrl+w"),
+        ("scroll down a bit more", "msedge.exe", "pagedown"),
+        ("scroll down", "excel.exe", None),
+        ("turn the volume up", None, "volumeup*4"),
+        ("turn up the heat", None, None),
+        ("minimize the window", None, "minimize"),
+        ("open notepad", None, "notepad.exe"),
+        ("open my downloads folder", None, "shell:Downloads"),
+        ("search google for cats and open the first result", None, None),
+        ("google maps", None, None),
+        ("open the first link", "chrome.exe", None),
+        ("What is on this page?", "chrome.exe", None),
+        ("go back to the shop and buy it", "chrome.exe", None),
+    ],
+)
+def test_quick_commands_in_english(monkeypatch, said, front, wanted):
+    monkeypatch.setattr(apps, "installed", dict)
+    todo = instant.match(said, front)
+    assert (todo and (todo.keys or todo.url or todo.app)) == wanted
+    if todo:
+        assert not re.search("[가-힣]", todo.reply)
+
+
+@pytest.mark.parametrize(
+    "text, seconds",
+    [
+        ("scroll down for 30 seconds", 30), ("keep scrolling for at least two and", 0), ("play it for an hour and a half", 5400),
+        ("watch the screen for at least five minutes", 300), ("scroll for 1 minute and 30 seconds", 90), ("do that ten minutes or more", 600),
+        ("half an hour", 0), ("wait for half an hour", 1800), ("remind me in 5 minutes", 0), ("set a timer for 5 minutes", 0),
+        ("open the mail from 5 minutes ago", 0),
+    ],
+)  # fmt: skip
+def test_lengths_of_time_in_english(text, seconds):
+    assert durations.lasting(text) == seconds
+
+
+def test_routines_in_english(monkeypatch, tmp_path):
+    monkeypatch.setenv("BAROHAE_DATA_DIR", str(tmp_path))
+    lang.use("en")
+    try:
+        r = Routines()
+        assert r.handle("open my mail", "x") is None and r.handle("what is a routine check", "x") is None
+        assert "morning" in r.handle("Save this as my morning routine.", "open my mail").text and r.all == {"morning": "open my mail"}
+        r.handle("create a routine called music: open YouTube and play jazz")
+        assert r.all["music"] == "open YouTube and play jazz"
+        r.handle("save checking the weather as a routine called weather")
+        assert r.all["weather"] == "checking the weather"
+        assert r.about("run my morning routine") and r.handle("please run my morning routine again").task.startswith("open my mail")
+        assert "music" in r.handle("which routines do I have?").text
+        assert "Which routine" in r.handle("start the evening routine").text
+        r.handle("delete the music routine")
+        assert "music" not in r.all
+    finally:
+        lang.use("ko")
+
+
+def test_the_language_is_kept_and_reaches_the_messages(monkeypatch, tmp_path):
+    monkeypatch.setattr(lang, "of_windows", lambda: "ko")
+    settings = Settings(tmp_path / "s.json")
+    assert settings.language == "ko" and lang.t("가", "b") == "가"
+    settings.language = "en"
+    settings.save()
+    try:
+        assert Settings(tmp_path / "s.json").language == "en" and lang.t("가", "b") == "b"
+        assert "2am" in cli_error("You've hit your 5-hour limit · resets 2am") and not re.search("[가-힣]", cli_error("not logged in"))
+    finally:
+        lang.use("ko")
+
+
+@pytest.mark.parametrize(
+    "text, gives_up",
+    [("I can\u2019t find the folder", True), ("The folder is not open yet", True), ("It failed", True), ("Opened the downloads folder", False)],
+)
+def test_failure_is_recognised_in_english(text, gives_up):
+    assert bool(GIVING_UP.search(text)) is gives_up

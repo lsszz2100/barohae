@@ -24,6 +24,34 @@ _PART = re.compile(rf"({_NUMBER})\s*(시간|분|초)(\s*반)?")
 _REPEATING = re.compile(rf"반복|계속|번갈아|(?:{_NUMBER})\s*(?:번|회)(?!째|호)")
 
 
+_WORDS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+    "ten": 10, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "forty-five": 45, "fifty": 50, "sixty": 60, "ninety": 90,
+    "half an": 0.5, "half a": 0.5,
+}  # fmt: skip
+_AMOUNT = rf"\d+(?:\.\d+)?|{'|'.join(sorted(_WORDS, key=len, reverse=True))}"
+_ENGLISH_PART = rf"({_AMOUNT})\s+(hour|minute|second)s?\b(\s+and a half)?"
+_FOR = r"(?:at least|no less than|more than|over|about|around|exactly|another|a full)"
+# "for 30 seconds", "at least five minutes", "ten minutes or more"; not "in 5 minutes", "a timer for 5 minutes".
+_ENGLISH_LASTING = re.compile(
+    rf"(?:(?<!timer )(?<!alarm )(?<!reminder )\b(?:for|wait)\s+(?:{_FOR}\s+)*|\bat least\s+)(?P<a>{_ENGLISH_PART}(?:\s*(?:and|,)?\s*{_ENGLISH_PART})*)"
+    rf"(?!\s+(?:old|ago|later|from now))|\b(?P<b>{_ENGLISH_PART})\s+(?:or more|or longer|straight|long)\b",
+    re.I,
+)
+_ENGLISH_PIECE = re.compile(rf"\b{_ENGLISH_PART}", re.I)
+_ENGLISH_REPEATING = re.compile(rf"\brepeat|\bkeep(?: on)? \w+ing\b|\bover and over\b|\bagain and again\b|\b(?:{_AMOUNT})\s+times\b", re.I)
+_ENGLISH_UNIT = {"hour": 3600, "minute": 60, "second": 1}
+
+
+def _english(text: str) -> float:
+    total = 0.0
+    for match in _ENGLISH_LASTING.finditer(text):
+        for amount, unit, half in _ENGLISH_PIECE.findall(match["a"] or match["b"]):
+            value = _WORDS.get(amount.lower()) or float(amount)
+            total += (value + (0.5 if half else 0)) * _ENGLISH_UNIT[unit.lower()]
+    return total
+
+
 def number(text: str) -> float:
     if text[0].isdigit():
         return float(text)
@@ -41,7 +69,7 @@ def number(text: str) -> float:
 
 def lasting(text: str) -> int:
     """Seconds the request must go on for; 0 when it names no such time."""
-    total = 0.0
+    total = _english(text)
     for match in _LASTING.finditer(text):
         for amount, unit, half in _PART.findall(match[0]):
             total += (number(amount) + (0.5 if half else 0)) * UNIT[unit]
@@ -53,4 +81,4 @@ def time_limit(text: str) -> int:
 
 
 def repeating(text: str) -> bool:
-    return bool(_REPEATING.search(text)) or lasting(text) > 0
+    return bool(_REPEATING.search(text) or _ENGLISH_REPEATING.search(text)) or lasting(text) > 0

@@ -16,6 +16,8 @@ from ctypes import wintypes as w
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from .lang import t
+
 GLIDE_MIN_S, GLIDE_MAX_S = 0.09, 0.26
 RIPPLE_S = 0.32
 LABEL_CHARS = 26
@@ -43,13 +45,14 @@ def step_text(verb: str, args: dict, name: str = "") -> str:
     """The step in the user's words. Typed text is never repeated here: it may be private."""
     if verb == "open":
         text = args["text"]
-        return "여는 중: " + (text.split("//", 1)[-1].split("/", 1)[0] if "//" in text else text)
+        return t("여는 중: ", "Opening: ") + (text.split("//", 1)[-1].split("/", 1)[0] if "//" in text else text)
     if verb == "press":
-        return "키 누르기: " + "+".join(args.get("keys", ()))
+        return t("키 누르기: ", "Pressing: ") + "+".join(args.get("keys", ()))
     fixed = {
-        "click": "클릭", "double": "더블클릭", "drag": "끌기", "scroll": "스크롤", "type": "입력 중", "move": "이동",
-        "wait": "기다리는 중",
-    }.get(verb, "")  # fmt: skip
+        "click": ("클릭", "Click"), "double": ("더블클릭", "Double-click"), "drag": ("끌기", "Drag"), "scroll": ("스크롤", "Scroll"),
+        "type": ("입력 중", "Typing"), "move": ("이동", "Move"), "wait": ("기다리는 중", "Waiting"),
+    }.get(verb)  # fmt: skip
+    fixed = t(*fixed) if fixed else ""
     return f"{fixed}: {name}" if fixed and name else fixed
 
 

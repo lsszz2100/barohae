@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 from .cli_ai import NO_WINDOW, GeminiSignIn, child_env, cli_error, find_program, gemini_home, kill_tree, list_models
+from .lang import t
 from .paths import work_dir
 from .settings import MODEL_NAME
 
@@ -45,7 +46,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _ask_vendor(name: str, key: str, model: str) -> tuple[dict, str]:
     """Look up one model, or all of them when `model` is empty. Returns the answer and what went wrong."""
     if not key.isascii() or any(c.isspace() for c in key):
-        return {}, "API 키 형식이 올바르지 않습니다."
+        return {}, t("API 키 형식이 올바르지 않습니다.", "This does not look like an API key.")
     more = {"claude": "?limit=1000", "gemini": "?pageSize=1000"}.get(name, "")
     url = MODELS_URL[name] + model if model else MODELS_URL[name].rstrip("/") + more
     request = urllib.request.Request(url, headers=_headers(name, key))
@@ -54,14 +55,14 @@ def _ask_vendor(name: str, key: str, model: str) -> tuple[dict, str]:
             return json.load(reply), ""
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            return {}, f"키는 확인됐지만 '{model}' 모델을 쓸 수 없습니다."
+            return {}, t(f"키는 확인됐지만 '{model}' 모델을 쓸 수 없습니다.", f"The key works, but the model '{model}' cannot be used.")
         if exc.code in (400, 401, 403):
-            return {}, "API 키가 유효하지 않습니다."
+            return {}, t("API 키가 유효하지 않습니다.", "The API key is not valid.")
         if exc.code == 429:
-            return {}, "사용 한도를 넘었습니다. 잠시 후 다시 시도해 주세요."
-        return {}, f"확인하지 못했습니다. (HTTP {exc.code})"
+            return {}, t("사용 한도를 넘었습니다. 잠시 후 다시 시도해 주세요.", "The usage limit is reached. Try again later.")
+        return {}, t(f"확인하지 못했습니다. (HTTP {exc.code})", f"It could not be checked. (HTTP {exc.code})")
     except (OSError, ValueError):
-        return {}, "인터넷 연결을 확인해 주세요."
+        return {}, t("인터넷 연결을 확인해 주세요.", "Check the internet connection.")
 
 
 def check_key(name: str, key: str, model: str) -> str:
@@ -101,7 +102,7 @@ def check_cli(name: str) -> str:
         return str(exc)
     if name == "gemini":
         signed_in = (gemini_home() / ".gemini" / "oauth_creds.json").exists()
-        return "" if signed_in else "Google 로그인이 필요합니다."
+        return "" if signed_in else t("Google 로그인이 필요합니다.", "Sign in with Google first.")
     args = ["auth", "status"] if name == "claude" else ["login", "status"]
     try:
         done = subprocess.run(
@@ -109,7 +110,7 @@ def check_cli(name: str) -> str:
             stdin=subprocess.DEVNULL, cwd=work_dir(), env=child_env(name), creationflags=NO_WINDOW,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
-        return "로그인 상태를 확인하지 못했습니다."
+        return t("로그인 상태를 확인하지 못했습니다.", "The sign-in could not be checked.")
     output = done.stdout + done.stderr
     if name == "claude" and '"loggedIn": true' in output:
         return ""
@@ -121,7 +122,7 @@ def check_cli(name: str) -> str:
 def login(name: str) -> subprocess.Popen | GeminiSignIn:
     """Open the program's own sign-in, which continues in the browser."""
     if sys.platform != "win32":
-        raise RuntimeError("Windows에서만 로그인할 수 있습니다.")
+        raise RuntimeError(t("Windows에서만 로그인할 수 있습니다.", "Signing in works on Windows only."))
     if name == "gemini":
         find_program(name)
         return GeminiSignIn()
@@ -153,6 +154,6 @@ def wait_for_login(name: str, window: subprocess.Popen | GeminiSignIn) -> str:
             end(window)
             return ""
         if closed:
-            return "로그인을 마치지 못했습니다. 다시 시도해 주세요."
+            return t("로그인을 마치지 못했습니다. 다시 시도해 주세요.", "The sign-in was not finished. Try again.")
     end(window)
-    return "로그인 시간이 지났습니다. 다시 시도해 주세요."
+    return t("로그인 시간이 지났습니다. 다시 시도해 주세요.", "The sign-in took too long. Try again.")

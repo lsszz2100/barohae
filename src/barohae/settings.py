@@ -11,6 +11,7 @@ import sys
 import threading
 from pathlib import Path
 
+from . import lang
 from .paths import data_dir
 
 AIS = ("claude", "gpt", "gemini")
@@ -65,10 +66,12 @@ class Settings:
         self.active = "claude"
         self.confirm = False
         self.pinned = False
+        self.language = lang.of_windows()
         self.place: list[int] | None = None  # where the pinned widget belongs
         self.ai = {name: {"method": "cli", "models": {}} for name in AIS}
         self.keys: dict[str, str] = {}
         self._load()
+        lang.use(self.language)
 
     def _load(self) -> None:
         try:
@@ -76,6 +79,8 @@ class Settings:
             self.active = saved["active"] if saved.get("active") in AIS else "claude"
             self.confirm = saved.get("confirm") is True
             self.pinned = saved.get("pinned") is True
+            if saved.get("language") in lang.LANGUAGES:
+                self.language = saved["language"]
             place = saved.get("place")
             if isinstance(place, list) and len(place) == 2 and all(type(v) is int for v in place):
                 self.place = place
@@ -93,7 +98,8 @@ class Settings:
     def save(self) -> None:
         with self.lock:
             data = {
-                "active": self.active, "confirm": self.confirm, "pinned": self.pinned, "place": self.place, "ai": self.ai, "keys": self.keys,
+                "active": self.active, "confirm": self.confirm, "pinned": self.pinned, "place": self.place,
+                "language": self.language, "ai": self.ai, "keys": self.keys,
             }  # fmt: skip
             temp = self.path.with_suffix(".tmp")
             temp.write_text(json.dumps(data, indent=1), encoding="utf-8")
@@ -134,6 +140,7 @@ class Settings:
         return {
             "active": self.active,
             "confirm": self.confirm,
+            "language": self.language,
             "ai": {
                 name: {
                     "method": self.method(name),

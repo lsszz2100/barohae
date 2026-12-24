@@ -13,6 +13,7 @@ from .engine.act.executor import INPUT_VERBS
 from .engine.brain import Brain
 from .engine.brain.loop import SEND_TARGET
 from .executor import tell
+from .lang import t
 
 AFTER_ANSWER_S = 1.0
 GLANCE_S = 1.5  # how old a look taken while the user was speaking may be
@@ -21,13 +22,19 @@ MAX_LOOKS = 6
 TOUCH_S = 0.3  # after the first small reaction, before a finished task is believed
 OTHER_WAYS = 2  # times the model is sent back to try another way before "it cannot be done" is accepted
 REPEAT_WAIT_MS = 10000
-CANNOT = "할 수 없"
+CANNOT = re.compile(r"할 수 없|\b(?:can(?:no|'|’)?t|cannot) (?:do|be done)", re.I)
 NOTED = "The user just said:"
-CHANGES = re.compile(r"말고|취소|그만|아니|대신|잠깐|하지\s*마|바꿔|틀렸|멈춰")
-NEEDS_USER = re.compile(r"로그인|비밀번호|인증|권한|결제|캡차|한도")
+DROPS = re.compile(r"그만|말고|취소|\b(?:stop|instead|cancel|never ?mind)\b", re.I)
+CHANGES = re.compile(r"말고|취소|그만|아니|대신|잠깐|하지\s*마|바꿔|틀렸|멈춰|\b(?:instead|cancel|never ?mind|wait|stop|don['’]?t|actually|wrong|not that)\b", re.I)
+NEEDS_USER = re.compile(
+    r"로그인|비밀번호|인증|권한|결제|캡차|한도|\b(?:log|sign)(?:ged)?[ -]?in\b|password|verif|permission|payment|captcha|limit", re.I
+)
 GIVING_UP = re.compile(
     r"수(?:가|는)?\s*없|못\s*(?:했|찾|열|하|봤)|(?:보이|열리|나타나|뜨|확인되|파악되)지\s*(?:는\s*)?않|안\s*(?:보|열|떴|나타)|"
-    r"실패|(?:여는|열리는|로딩)\s*중"
+    r"실패|(?:여는|열리는|로딩)\s*중|"
+    r"\b(?:can(?:no|'|’)?t|cannot|could(?: not|n['’]?t)|unable|not able|failed|not found|still (?:loading|opening)|"
+    r"did(?: not|n['’]?t) (?:open|appear|load|work|show)|(?:is|are)(?: not|n['’]?t) (?:visible|open|there|available|on screen|showing))\b",
+    re.I,
 )
 
 
@@ -92,7 +99,7 @@ class WidgetBrain(Brain):
                 else f"Timed task: the {self.lasts} s are over. Finish with done."
             )
         if self._hold is None or self._hold.is_set():
-            self.executor.show("생각 중…")
+            self.executor.show(t("생각 중…", "Thinking…"))
         self.doubt = False
         changes = self.ring.changes
         try:
@@ -177,14 +184,14 @@ class WidgetBrain(Brain):
         if not self._more_looks():
             self.ways += 1
             self.acted_since_way = False
-            self.executor.show("다른 방법을 찾는 중…")
+            self.executor.show(t("다른 방법을 찾는 중…", "Looking for another way…"))
             self.feedback.append(
                 "It still does not work, and nothing was said yet. Work out from the screen why, then do it another way: "
                 "the keyboard, a menu, a search, a direct address, another window. Do not repeat what already failed. "
                 "Say that it cannot be done only if no other way is left."
             )
             return
-        self.executor.show("다시 확인하는 중…")
+        self.executor.show(t("다시 확인하는 중…", "Checking again…"))
         deadline = time.monotonic() + LOOK_AGAIN_S[min(self.looks, len(LOOK_AGAIN_S) - 1)]
         self.looks += 1
         self.all_looks += 1
@@ -202,7 +209,7 @@ class WidgetBrain(Brain):
     def _too_early(self) -> None:
         """Take back a done that comes before the time the user asked for, unless the work turned out impossible."""
         summary = self._done_summary
-        if summary is None or self.elapsed() >= self.lasts or CANNOT in summary or self.cfg.dry_run:
+        if summary is None or self.elapsed() >= self.lasts or CANNOT.search(summary) or self.cfg.dry_run:
             return
         self._done_summary = None
         self.feedback.append(f"You wrote done after {self.elapsed():.0f} s, but the user wants {self.lasts} s. Go on.")
@@ -237,7 +244,7 @@ class WidgetBrain(Brain):
             self.plan_time(line)
             self.lasts = round(self.elapsed()) + more
             self.cfg.max_seconds = max(self.cfg.max_seconds, self.lasts + 300)
-        elif any(word in line for word in ("그만", "말고", "취소")):
+        elif DROPS.search(line):
             self.lasts, self.repeats = 0, False
         self.feedback.append(
             f"{NOTED} {line!r}. Often it is the next step: do it after what you are doing now. If it changes the "

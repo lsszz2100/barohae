@@ -15,6 +15,7 @@ from . import apps, instant
 from .cli_ai import NO_WINDOW, CliAIs, kill_tree
 from .desktop import WINDOWS, Desktop
 from .durations import time_limit
+from .lang import t
 from .memory import Entry, Memory
 from .paths import data_dir
 from .routines import Routines
@@ -66,22 +67,22 @@ class Reply:
             summary = rest.lstrip(":; ").partition(" [")[0]
             if status in ("done", "asked"):
                 if not self.fresh:
-                    self.text = summary if summary not in ("", "done") else self.text or "완료했습니다."
+                    self.text = summary if summary not in ("", "done") else self.text or t("완료했습니다.", "Done.")
             elif status == "unverified":
                 claimed = rest.partition("model claimed:")[2].strip()
-                self.text = self.text or claimed or "실행했지만 결과를 확인하지 못했습니다."
+                self.text = self.text or claimed or t("실행했지만 결과를 확인하지 못했습니다.", "I did it, but could not check the result.")
             elif status == "stopped":
-                self.text = "멈췄습니다."
+                self.text = t("멈췄습니다.", "Stopped.")
             elif ai_error:
                 self.text = ai_error
             elif status == "timeout":
-                self.text = "시간 안에 끝내지 못했습니다."
+                self.text = t("시간 안에 끝내지 못했습니다.", "I could not finish in time.")
             else:
                 log_error(f"{status}{rest}")
                 self.text = (
-                    "여러 방법으로 해 봤지만 할 수 없었습니다."
+                    t("여러 방법으로 해 봤지만 할 수 없었습니다.", "I tried several ways, but it could not be done.")
                     if status in ("stuck", "max_turns")
-                    else "문제가 생겨 이 작업은 하지 못했습니다. 다시 말씀해 주세요."
+                    else t("문제가 생겨 이 작업은 하지 못했습니다. 다시 말씀해 주세요.", "Something went wrong. Please ask again.")
                 )
 
 
@@ -243,9 +244,9 @@ class Tasks:
                 session.dropped = True
             return
         if self.stopping:
-            self.reply.text = "멈췄습니다."
+            self.reply.text = t("멈췄습니다.", "Stopped.")
         elif not self.reply.ended:
-            self.reply.text = self.ai_error or "작업이 도중에 끊겼습니다. 다시 말씀해 주세요."
+            self.reply.text = self.ai_error or t("작업이 도중에 끊겼습니다. 다시 말씀해 주세요.", "The task broke off. Please ask again.")
         self.running, self.stopping, self.question = False, False, None
         self._remember()
         late, self.late = self.late, []
@@ -365,12 +366,12 @@ class Tasks:
         job = {
             "text": text, "live": live, "seconds": time_limit(text), "confirm": self.settings.confirm,
             "display": self.desktop.target_display(), "held": held,
-            "opening": time.monotonic() - self.opened_at < OPENING_S,
+            "opening": time.monotonic() - self.opened_at < OPENING_S, "language": self.settings.language,
         }  # fmt: skip
         if method == "api":
             key = self.settings.key(name)
             if not key:
-                self.reply.text = "저장된 API 키가 없습니다. 설정에서 등록해 주세요."
+                self.reply.text = t("저장된 API 키가 없습니다. 설정에서 등록해 주세요.", "No API key is saved. Add one in the settings.")
                 return
             job.update(provider=f"{API_VENDOR[name]}:{model}", key_env=KEY_ENV[name], key=key)
         else:
@@ -389,7 +390,7 @@ class Tasks:
             self.warm()
         self.running = True
         if not self.worker or not self.worker.tell({"run": job}):
-            self.running, self.reply.text = False, "실행하지 못했습니다. 다시 말씀해 주세요."
+            self.running, self.reply.text = False, t("실행하지 못했습니다. 다시 말씀해 주세요.", "I could not start. Please ask again.")
 
     def glance(self) -> None:
         """The user started to speak or type: look at the screen now, so the request does not have to wait for it."""

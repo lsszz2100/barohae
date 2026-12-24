@@ -25,7 +25,7 @@ Barohae (바로해, Korean for *"do it right away"*) is a small widget that floa
 
 <img src="docs/demo-en.gif" alt="Barohae adds two items, fills in a name and an email, picks a time and places the order" width="100%">
 
-One sentence, two items, a form and a pick-up time: **9 seconds**, at real speed. Nobody touched the mouse.
+One sentence, two items, a form and a pick-up time: **7 seconds**, at real speed. Nobody touched the mouse.
 
 <details>
 <summary>How this was recorded</summary>
@@ -46,7 +46,7 @@ A real run with Claude Sonnet 5.6 in an empty test browser, not a mock-up. The A
 
 | | |
 |---|---|
-| ⚡ **It starts while you are still talking** | Say *"open Google and go to Naver"* and Google is already opening before you reach the second half. |
+| ⚡ **It starts while you are still talking** | Say *"open Google and go to Reddit"* and Google is already opening while you say the rest. |
 | 🚀 **Simple things need no AI** | Opening sites and apps, tabs, scrolling and volume are handled on your PC, instantly and for free. |
 | 🎯 **It clicks what it means to click** | It reads the real position of buttons and links as well as looking at the picture. |
 | 🖱️ **It has its own pointer** | A glowing arrow shows every step. Your mouse is borrowed only for the moment of a click, then put back. |
@@ -62,12 +62,32 @@ We timed the same three jobs with each AI on an ordinary Windows 10 PC. Times ar
 | AI (model) | Answer a question about the page | Click one button | Fill in and send the whole order |
 |---|:---:|:---:|:---:|
 | **Claude** (Sonnet 5.6, web sign-in) | 1.2 → **1.5** | 1.1 → **3.7** | 1.9 → **7.9** |
-| **Gemini** (3.1 Flash-Lite, free API key) | 2.0 → **2.1** | 1.8 → **2.6** | 1.7 → **6.1** |
+| **GPT** (6.1 terra, web sign-in) | 1.2 → **1.4** | 1.3 → **4.5** | 1.4 → **8.3** |
+| **Gemini** (3.1 Flash-Lite, free key) 🏆 *fastest Gemini* | 2.0 → **2.1** | 1.8 → **2.6** | 1.7 → **6.1** |
+| **Gemini** (3.5 Flash-Lite, free key) | 4.8 → **4.9** | 3.3 → **3.9** | 1.4 → **9.8** |
 | **No AI needed** ("open YouTube") | – | – | handed to Windows in about **0.001** |
 
-<sub>Middle value of 3 runs each, December 2026, typed requests. Every order and every click was correct; Gemini Flash-Lite got one of its three answers wrong. When you speak, add the short pause that tells Barohae you have finished: about 0.5 s for a clear step, 1.2 s after a finished sentence. Your network, your plan and the load on your PC change these numbers.</sub>
+<sub>Middle value of 3 runs each, December 2026, typed requests. Every order and every click was correct; Gemini 3.1 Flash-Lite got one of its three answers wrong. When you speak, add the short pause that tells Barohae you have finished: about 0.5 s for a clear step, 1.2 s after a finished sentence. Your network, your plan and the load on your PC change these numbers.</sub>
 
-**Which one should I choose?** Claude Sonnet was the most dependable in our runs. Gemini Flash-Lite is quick and works with a free key, and suits short, simple jobs. You can switch at any time without losing the conversation.
+<details>
+<summary><b>Which Gemini is the fastest?</b> We compared ten models with a free key</summary>
+<br>
+
+| Model | Shortest possible reply | On real tasks |
+|---|:---:|---|
+| 🏆 **3.1 Flash-Lite** | **0.9 s** | Fastest, 8 of 9 correct |
+| **3.5 Flash-Lite** | 1.8 s | A little slower, 9 of 9 correct |
+| **4 Hydrogen** | 3.7 s | Question 9.2 s, click 5.3 s (one run each, both correct); a free key allows 20 requests a day |
+| **4 Helium** | 4.5 to 17.5 s | About 28 s for a question or a click; the whole order did not finish in 40 s |
+| 3.5 Flash, 3.6 Flash | 11 to 12 s, or none within 30 s | Not tried |
+| 3.7 Flash, 3.8 Flash | Overloaded, or none within 30 s | 3.8 Flash: no answer within 40 s |
+| 4 Carbon, 4 Neon | Refused: over the free limit | Not tried |
+
+<sub>One evening in December 2026, one or two requests per model for the short reply. Times varied a lot from one request to the next, and we did not try a paid key. The model list in the settings shows what your own key offers.</sub>
+
+</details>
+
+**Which one should I choose?** Claude Sonnet and GPT were both quick and got everything right in our runs. With a free Gemini key, take Flash-Lite: 3.1 for speed, 3.5 for accuracy. You can switch at any time without losing the conversation.
 
 ## Get started
 
@@ -80,8 +100,6 @@ We timed the same three jobs with each AI on an ordinary Windows 10 PC. Times ar
 Prefer an icon on the desktop and in the Start menu? Run `setup.bat` once.
 
 ### Connect your AI
-
-<img src="docs/settings.png" alt="The settings: choose an AI, sign in on the web or use an API key, choose a model" width="300" align="right">
 
 There are two ways, and both are checked for real before they are saved:
 
@@ -98,7 +116,11 @@ Then pick any model your account offers.
 
 <sub>Check each provider's terms before you use a subscription sign-in with another program. If in doubt, use an API key.</sub>
 
-<br clear="right">
+<div align="center">
+<img src="docs/settings.png" alt="The settings: language, AI, web sign-in or API key, and model" width="300">
+<br>
+<sub>Everything is set in one small panel, in English or Korean.</sub>
+</div>
 
 ## Things to ask
 
@@ -112,9 +134,12 @@ Use your own words. Barohae goes by what you mean, not by fixed commands.
 | *"Open Notepad and write a short thank-you note"* | Starts the app and types |
 | *"Scroll down slowly for 30 seconds"* | Keeps going for the full 30 seconds |
 | *"Do the same for the next one"* | Uses what it remembers from before |
+| *"Save this as my morning routine"* | Remembers what you just did under that name |
+| *"Run my morning routine"* | Does it again |
+| *"Stop"* · *"Stop listening"* · *"Quit Barohae"* | Stops the task · the microphone · the program |
 
 > [!NOTE]
-> **Languages.** You can *type* in English, Korean or any other language your AI understands, and it answers in that language. *Speech recognition*, the menus and the instant commands are tuned for **Korean** today. Help with other languages is very welcome; see [Make it yours](#make-it-yours).
+> **English and Korean** are built in: speech, menus, spoken answers and instant commands. Barohae starts in the language of your Windows; change it at the top of the settings. You can *type* in any other language your AI understands. Would you like to add yours? See [Make it yours](#make-it-yours).
 
 ## Does it only work in a browser?
 
@@ -192,7 +217,7 @@ Good places to start:
 | add an instant command | `src/barohae/instant.py` |
 | change how the AI behaves | `src/barohae/rules.py` |
 | add websites or app names | `src/barohae/instant.py`, `apps.py` |
-| translate it | `src/barohae/ui/widget.html`, `instant.py`, `tasks.py`, `pointer.py` |
+| add a language | `TEXT` in `src/barohae/ui/widget.html`, `src/barohae/lang.py`, `instant_en.py`, `routines_en.py` |
 
 <details>
 <summary><b>For developers</b></summary>
@@ -219,7 +244,7 @@ More than 1,000 automatic tests run without touching your mouse, keyboard or acc
 ## Safety and privacy
 
 > [!WARNING]
-> **By default Barohae acts without asking first.** Turn on the last switch in the settings (*보내기·삭제 전에 물어보기*, "ask before sending or deleting") if you want to approve risky actions, especially while important accounts are open. Text on the screen can try to mislead an AI.
+> **By default Barohae acts without asking first.** Turn on the last switch in the settings (*Ask before sending or deleting*) if you want to approve risky actions, especially while important accounts are open. Text on the screen can try to mislead an AI.
 
 - **Your screen:** while a task runs, screenshots go to the AI provider you chose, and to nobody else. Speech is handled by the browser's speech service.
 - **Free Gemini keys** may allow Google to use what is sent to improve its products. Do not use one with confidential things on the screen.
@@ -227,7 +252,7 @@ More than 1,000 automatic tests run without touching your mouse, keyboard or acc
 - **Your PC only:** the local server listens on `127.0.0.1` and refuses other websites, and anyone without a key that only your Windows account can read.
 - **No logs** of your tasks are kept unless you set `BAROHAE_LOG=1` to track down a problem.
 
-**To stop it at any moment**, press the red button, say *"멈춰"* or press `Esc` twice.
+**To stop it at any moment**, press the red button, say *"stop"* or press `Esc` twice.
 
 ## FAQ
 

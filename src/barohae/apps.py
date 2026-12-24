@@ -14,7 +14,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FOLDERS = {
     "다운로드": "Downloads", "문서": "Personal", "내문서": "Personal", "바탕화면": "Desktop", "사진": "My Pictures",
     "음악": "My Music", "동영상": "My Video", "내pc": "MyComputerFolder", "내컴퓨터": "MyComputerFolder",
-    "휴지통": "RecycleBinFolder",
+    "휴지통": "RecycleBinFolder", "downloads": "Downloads", "documents": "Personal", "mydocuments": "Personal", "desktop": "Desktop",
+    "pictures": "My Pictures", "photos": "My Pictures", "music": "My Music", "videos": "My Video", "thispc": "MyComputerFolder",
+    "mycomputer": "MyComputerFolder", "recyclebin": "RecycleBinFolder", "trash": "RecycleBinFolder",
 }  # fmt: skip
 PROGRAMS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "calc": "calc.exe", "paint": "mspaint.exe", "explorer": "explorer.exe",
@@ -67,7 +69,7 @@ def installed() -> dict[str, str]:
 
 def find(name: str) -> str:
     """What to hand to Windows to open this app or folder, or "" when the name is unknown or unclear."""
-    wanted = re.sub(r"(?:폴더|앱|어플|프로그램)$", "", _norm(name))
+    wanted = re.sub(r"(?:폴더|앱|어플|프로그램|folder|app|application|program)$", "", _norm(name))
     if wanted in FOLDERS:
         return f"shell:{FOLDERS[wanted]}"
     if wanted in PROGRAMS:

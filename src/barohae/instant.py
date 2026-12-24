@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from urllib.parse import quote
 
-from . import apps
+from . import apps, instant_en
+from .quick import NEW_TAB, Instant
 
-NEW_TAB = "https://www.google.com/"
 BROWSERS = {"크롬": "chrome.exe", "엣지": "msedge.exe", "에지": "msedge.exe", "웨일": "whale.exe"}
 SITES = {
     "네이버": "https://www.naver.com/",
@@ -91,16 +90,9 @@ _KEYS = [
 _KEYS = [(re.compile(f"^{pattern}$"), keys, reply, browser) for pattern, keys, reply, browser in _KEYS]
 
 
-@dataclass(frozen=True)
-class Instant:
-    reply: str
-    url: str = ""
-    browser: str | None = None  # exe name; None: the browser in front, else the default one
-    app: str = ""
-    keys: str = ""
-
-
 def match(text: str, front_exe: str | None = None) -> Instant | None:
+    if not re.search("[가-힣]", text):
+        return instant_en.match(text, front_exe)
     s = re.sub(r"\s+", " ", text).strip().rstrip(".!?~ ")
     while m := _FILLER.match(s):
         s = s[m.end() :]

@@ -13,6 +13,8 @@ import sys
 import threading
 import time
 
+from .lang import t
+
 WIDGET_TITLE = "Barohae"
 SIZES = {"panel": (320, 138), "settings": (320, 392)}  # at 100 % scaling
 MARGIN = 10
@@ -280,7 +282,7 @@ class Desktop:
         elif path:
             subprocess.Popen([path, url])
         elif browser:
-            raise RuntimeError("그 브라우저가 설치되어 있지 않습니다.")
+            raise RuntimeError(t("그 브라우저가 설치되어 있지 않습니다.", "That browser is not installed."))
         else:
             os.startfile(url)
             return
@@ -308,13 +310,13 @@ class Desktop:
         from .engine.act.windows import tap
 
         if not self.target or not _u.IsWindow(self.target):
-            raise RuntimeError("작업할 창을 찾지 못했습니다.")
+            raise RuntimeError(t("작업할 창을 찾지 못했습니다.", "There is no window to work in."))
         if keys == "minimize":
             _u.ShowWindow(self.target, SW_MINIMIZE)
             return
         combo, _, times = keys.partition("*")
         if not combo.startswith(("volume", "win+d")) and not self._focus(self.target):
-            raise RuntimeError("창을 앞으로 가져오지 못했습니다.")
+            raise RuntimeError(t("창을 앞으로 가져오지 못했습니다.", "The window could not be brought to the front."))
         for _ in range(int(times or 1)):
             tap(combo.split("+"))
 

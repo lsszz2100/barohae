@@ -44,6 +44,7 @@ from .engine.tasks import TaskStore
 from .engine.telemetry import Telemetry
 from .engine.types import Frame
 from .executor import WidgetExecutor, tell
+from .lang import t, use
 from .paths import data_dir
 from .planner import GLANCE_S, WidgetBrain
 from .pointer import Pointer
@@ -61,14 +62,14 @@ FPS = 8.0
 def api_error(error: str) -> str:
     """Why the vendor did not answer, in words the user can act on."""
     if re.search(r"HTTP 429|RESOURCE_EXHAUSTED", error):
-        return "이 API 키의 사용 한도가 찼습니다. 잠시 후 다시 시도하거나 설정에서 다른 모델이나 AI를 선택해 주세요."
+        return t("이 API 키의 사용 한도가 찼습니다. 잠시 후 다시 시도하거나 설정에서 다른 모델이나 AI를 선택해 주세요.", "This API key has reached its usage limit. Try again later, or choose another model or AI in the settings.")
     if re.search(r"HTTP 40[13]|API key not valid", error):
-        return "API 키가 거절됐습니다. 설정에서 키를 다시 확인해 주세요."
+        return t("API 키가 거절됐습니다. 설정에서 키를 다시 확인해 주세요.", "The API key was refused. Check it in the settings.")
     if "HTTP 404" in error:
-        return "이 키로는 선택한 모델을 쓸 수 없습니다. 설정에서 다른 모델을 골라 주세요."
+        return t("이 키로는 선택한 모델을 쓸 수 없습니다. 설정에서 다른 모델을 골라 주세요.", "This key cannot use the chosen model. Choose another one in the settings.")
     if re.search(r"HTTP 5\d\d", error):
-        return "AI 서버가 바빠서 답하지 못했습니다. 잠시 후 다시 말씀해 주세요."
-    return "AI가 답하지 못했습니다. 인터넷 연결을 확인하고 다시 말씀해 주세요."
+        return t("AI 서버가 바빠서 답하지 못했습니다. 잠시 후 다시 말씀해 주세요.", "The AI server is busy. Please ask again in a moment.")
+    return t("AI가 답하지 못했습니다. 인터넷 연결을 확인하고 다시 말씀해 주세요.", "The AI did not answer. Check the internet connection and ask again.")
 
 
 class Runner:
@@ -107,7 +108,7 @@ class Runner:
             self.brain.began = time.monotonic()
             if self.held:
                 self.held.set()
-                self.brain.executor.show("생각 중…")
+                self.brain.executor.show(t("생각 중…", "Thinking…"))
         elif "stop" in message and self.work:
             asyncio.get_running_loop().call_later(STOP_S, self.work.cancel)
         elif "answer" in message:
@@ -161,6 +162,7 @@ class Runner:
 
     async def run(self, job: dict, folder: Path) -> int:
         live = job["live"]
+        use(job.get("language", "ko"))
         if job.get("key_env"):
             os.environ[job["key_env"]] = job["key"]
         config = Config(provider=job["provider"], max_seconds=job["seconds"], display=job["display"], fps=FPS)

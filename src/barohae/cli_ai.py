@@ -22,6 +22,7 @@ from typing import Callable
 from PIL import Image, ImageChops
 
 from .elements import ITEMS
+from .lang import t
 from .memory import Memory
 from .paths import data_dir, work_dir
 from .settings import KEY_ENV
@@ -63,7 +64,7 @@ def find_program(name: str) -> str:
     program = PROGRAM[name]
     path = shutil.which(program + ".cmd") or shutil.which(program + ".exe") or shutil.which(program)
     if not path:
-        raise RuntimeError(f"{program} CLI가 설치되어 있지 않습니다.")
+        raise RuntimeError(t(f"{program} CLI가 설치되어 있지 않습니다.", f"The {program} CLI is not installed."))
     return path
 
 
@@ -102,20 +103,24 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 DIED = "AI 프로그램이 멈췄습니다. 다시 말씀해 주세요."
+DIED_ENGLISH = "The AI program stopped. Please ask again."
 
 
 def cli_error(output: str, code: int | None = 1) -> str:
     """The reason a program failed, in words the user can act on."""
     if re.search(r"API key not valid|API_KEY_INVALID", output):
-        return "API 키가 유효하지 않습니다. 설정에서 다시 등록해 주세요."
+        return t("API 키가 유효하지 않습니다. 설정에서 다시 등록해 주세요.", "The API key is not valid. Enter it again in the settings.")
     if re.search(r"not logged in|API key is missing|please run /login|authentication required|unauthori[sz]ed|sign in", output, re.I):
-        return "로그인이 필요합니다. 설정에서 로그인해 주세요."
+        return t("로그인이 필요합니다. 설정에서 로그인해 주세요.", "Please sign in first, in the settings.")
     errors = [line.strip() for line in output.splitlines() if re.match(r"\s*error\b", line, re.I)]
     reason = errors[-1] if errors else output.strip()[-300:]
     if re.search(r"usage limit|hit your [^.]{0,20}limit|rate limit|quota", reason, re.I):
         when = re.search(r"(?:try again at|resets?(?: at)?)\s+([^.\n]+)", reason, re.I)
-        return "AI 사용 한도가 소진되었습니다. " + (f"{when[1].strip()} 이후 다시 쓰거나 " if when else "") + "다른 AI를 선택해 주세요."
-    return (reason or f"{DIED} (종료 코드 {code})")[:300]
+        return t(
+            "AI 사용 한도가 소진되었습니다. " + (f"{when[1].strip()} 이후 다시 쓰거나 " if when else "") + "다른 AI를 선택해 주세요.",
+            "The usage limit of this AI is reached. " + (f"Wait until {when[1].strip()} or choose" if when else "Choose") + " another AI.",
+        )
+    return (reason or f"{t(DIED, DIED_ENGLISH)} ({code})")[:300]
 
 
 def split_messages(messages: list[dict]) -> tuple[str, list[tuple[str, str]]]:
@@ -240,7 +245,7 @@ class Process:
                 self.proc.stdin.flush()
         except (OSError, ValueError) as exc:
             self.close()
-            raise RuntimeError(f"{DIED} ({exc})") from None
+            raise RuntimeError(f"{t(DIED, DIED_ENGLISH)} ({exc})") from None
 
     def receive(self, deadline: float) -> dict:
         while True:
@@ -248,7 +253,7 @@ class Process:
                 line = self.lines.get(timeout=max(0.01, deadline - time.monotonic()))
             except queue.Empty:
                 self.close()  # a late answer must not be read as the next one
-                raise RuntimeError("AI 응답 시간이 초과되었습니다.") from None
+                raise RuntimeError(t("AI 응답 시간이 초과되었습니다.", "The AI took too long to answer.")) from None
             if line is None:
                 raise RuntimeError(cli_error(self.noise, self.proc.wait()))
             try:
@@ -509,15 +514,15 @@ class Codex(RpcAI):
     def start(self) -> RpcProcess:
         known = {line.split()[0] for line in self._query("features", "list").splitlines() if line.strip()}
         if "shell_tool" not in known:
-            raise RuntimeError("이 Codex 버전은 안전하게 사용할 수 없습니다. Codex를 업데이트해 주세요.")
+            raise RuntimeError(t("이 Codex 버전은 안전하게 사용할 수 없습니다. Codex를 업데이트해 주세요.", "This version of Codex cannot be used safely. Please update Codex."))
         off = [arg for feature in sorted(self.OFF & known) for arg in ("--disable", feature)]
         try:
             servers = [s["name"] for s in json.loads(self._query("mcp", "list", "--json", *off))]
         except (ValueError, KeyError, TypeError):
-            raise RuntimeError("Codex의 MCP 서버 목록을 확인하지 못했습니다.") from None
+            raise RuntimeError(t("Codex의 MCP 서버 목록을 확인하지 못했습니다.", "The MCP servers of Codex could not be listed.")) from None
         for server in servers:
             if not re.fullmatch(r"[A-Za-z0-9_-]+", server):
-                raise RuntimeError(f"Codex MCP 서버 '{server}'를 끌 수 없습니다. 이름을 바꾸거나 해제해 주세요.")
+                raise RuntimeError(t(f"Codex MCP 서버 '{server}'를 끌 수 없습니다. 이름을 바꾸거나 해제해 주세요.", f"The Codex MCP server '{server}' cannot be switched off. Rename or remove it."))
             off += ["-c", f"mcp_servers.{server}.enabled=false"]
         process = RpcProcess("gpt", ["app-server", *off, "-c", 'web_search="disabled"'])
         client = {"name": "barohae", "title": "Barohae", "version": "1"}
@@ -525,7 +530,7 @@ class Codex(RpcAI):
         process.send({"jsonrpc": "2.0", "method": "initialized"})
         if not process.request("account/read", {}, 30).get("account"):
             process.close()
-            raise RuntimeError("로그인이 필요합니다. 설정에서 로그인해 주세요.")
+            raise RuntimeError(t("로그인이 필요합니다. 설정에서 로그인해 주세요.", "Please sign in first, in the settings."))
         models = {m.get("id"): m.get("isDefault") for m in process.request("model/list", {}, 20).get("data") or []}
         if models and self.model not in models:  # not offered to this account
             self.model = next((name for name, default in models.items() if default), "")
@@ -683,7 +688,7 @@ def ask_again(ai, messages: list[dict], on_text: OnText) -> str:
     try:
         return ai.ask(messages, listen)
     except RuntimeError as exc:
-        if heard or not str(exc).startswith(DIED) or getattr(ai, "closed", False):
+        if heard or not str(exc).startswith((DIED, DIED_ENGLISH)) or getattr(ai, "closed", False):
             raise
         return ai.ask(messages, listen)
 

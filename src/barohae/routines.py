@@ -8,6 +8,8 @@ import os
 import re
 from dataclasses import dataclass
 
+from . import routines_en
+from .lang import t
 from .paths import data_dir
 
 LIMIT = 100
@@ -82,32 +84,59 @@ class Routines:
     def about(self, text: str) -> bool:
         """Would `handle` answer this? Changes nothing."""
         text = _LEAD.sub("", " ".join(text.split()))
+        if routines_en.read(text):
+            return True
         return bool(re.search(_WORD, text)) and any(p.match(text) for p in (_SAVE, _LIST, _DROP, _RUN))
 
     def handle(self, text: str, recent: str = "") -> Answer | None:
         """None: not about routines, so it is an ordinary request. `recent` is what was asked last."""
         text = _LEAD.sub("", " ".join(text.split()))
+        if english := routines_en.read(text):
+            return self._english(text, recent, *english)
         if (m := _SAVE.match(text)) and (m["verb"].strip() or ":" in m["after"] or _ASKED.match(m["after"])):
             return self._register(m, recent)
         if _LIST.match(text):
-            return Answer(f"등록된 루틴은 {self.names()}입니다." if self.all else "등록된 루틴이 없습니다.")
+            return self._list()
         if m := _DROP.match(text):
-            name = self.find(m["name"])
-            if not name:
-                return Answer(self._unknown())
-            del self.all[name]
-            self._save()
-            return Answer(f"'{name}' 루틴을 지웠습니다.")
+            return self._drop(m["name"])
         if m := _RUN.match(text):
             name = self.find(m["name"])
             if name:
-                return Answer(task=f"{self.all[name]} (루틴 '{name}', 사용자가 방금 한 말: {text})")
+                return self._run(name, text)
             if self.all and (not m["name"] or "루틴" in text):
                 return Answer(self._unknown())
         return None
 
+    def _english(self, text: str, recent: str, kind: str, name: str, task: str) -> Answer:
+        if kind == "list":
+            return self._list()
+        if kind == "drop":
+            return self._drop(name)
+        if kind == "save":
+            return self._keep(name, task or recent)
+        found = self.find(name)
+        return self._run(found, text) if found else Answer(self._unknown())
+
+    def _list(self) -> Answer:
+        if not self.all:
+            return Answer(self._unknown())
+        return Answer(t(f"등록된 루틴은 {self.names()}입니다.", f"Your routines: {self.names()}."))
+
+    def _drop(self, name: str) -> Answer:
+        name = self.find(name)
+        if not name:
+            return Answer(self._unknown())
+        del self.all[name]
+        self._save()
+        return Answer(t(f"'{name}' 루틴을 지웠습니다.", f"Deleted the routine '{name}'."))
+
+    def _run(self, name: str, text: str) -> Answer:
+        return Answer(task=f"{self.all[name]} (routine '{name}'; the user just said: {text})")
+
     def _unknown(self) -> str:
-        return f"어떤 루틴인지 말씀해 주세요. {self.names()} 중에 있습니다." if self.all else "등록된 루틴이 없습니다."
+        if not self.all:
+            return t("등록된 루틴이 없습니다.", "No routine is saved yet.")
+        return t(f"어떤 루틴인지 말씀해 주세요. {self.names()} 중에 있습니다.", f"Which routine? There is {self.names()}.")
 
     def _register(self, m: re.Match, recent: str) -> Answer:
         before, after = m["before"].strip(), m["after"].strip()
@@ -132,13 +161,23 @@ class Routines:
                 if not task:
                     task = recent
         task = _TAIL.sub("", task.strip())
+        name = re.sub(r"(?:이라는|라는|이라고|라고|이란|란)$", "", _TAIL.sub("", name.strip())).strip()
+        answer = self._keep(name, task)
+        if task and m["verb"].strip() and re.search(r"실행|시작|진행|돌려|해", after):
+            answer.task = task
+        return answer
+
+    def _keep(self, name: str, task: str) -> Answer:
         if not task:
-            return Answer("어떤 작업을 등록할까요? 예: 메일 열고 새 메일 확인하는 거 아침 루틴으로 등록해줘.")
-        name = re.sub(r"(?:이라는|라는|이라고|라고|이란|란)$", "", _TAIL.sub("", name.strip())).strip() or task[:16].strip()
+            return Answer(
+                t(
+                    "어떤 작업을 등록할까요? 예: 메일 열고 새 메일 확인하는 거 아침 루틴으로 등록해줘.",
+                    "What should the routine do? For example: save opening my mail as my morning routine.",
+                )
+            )
+        name = name or task[:16].strip()
         if name not in self.all and len(self.all) >= LIMIT:
-            return Answer("루틴이 너무 많습니다. 안 쓰는 루틴을 먼저 지워 주세요.")
+            return Answer(t("루틴이 너무 많습니다. 안 쓰는 루틴을 먼저 지워 주세요.", "There are too many routines. Delete one first."))
         self.all[name] = task
         self._save()
-        done = f"'{name}' 루틴으로 등록했습니다. 말씀하시면 실행합니다."
-        now = m["verb"].strip() and re.search(r"실행|시작|진행|돌려|해", after)
-        return Answer(done, f"{task} (루틴 '{name}')" if now else "")
+        return Answer(t(f"'{name}' 루틴으로 등록했습니다. 말씀하시면 실행합니다.", f"Saved as the routine '{name}'. Ask for it whenever you like."))

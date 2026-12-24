@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from . import connections
 from .cli_ai import ask_again
 from .desktop import WINDOWS, Desktop
+from .lang import LANGUAGES, t, use
 from .paths import local_key
 from .settings import AIS, METHODS, MODEL_NAME, Settings
 from .tasks import DONE, Tasks, log_error
@@ -58,17 +59,17 @@ class App:
         self.quit = threading.Event()
 
     def show(self) -> bool:
-        return WINDOWS and self.desktop.open_widget(f"{self.url}/widget?key={self.key}")
+        return WINDOWS and self.desktop.open_widget(f"{self.url}/widget?key={self.key}&lang={self.settings.language}")
 
     def _ai(self, body: dict) -> str:
         if body.get("ai") not in AIS:
-            raise Refused("Claude, GPT, Gemini 중에서 선택해 주세요.")
+            raise Refused(t("Claude, GPT, Gemini 중에서 선택해 주세요.", "Choose Claude, GPT or Gemini."))
         return body["ai"]
 
     def run(self, body: dict) -> dict:
         texts = [str(body.get("text") or "").strip()]
         if not texts[0]:
-            raise Refused("할 일을 말하거나 입력해 주세요.")
+            raise Refused(t("할 일을 말하거나 입력해 주세요.", "Say or type what to do."))
         others = body.get("others")
         texts += [str(t).strip() for t in others[:4] if str(t).strip()] if isinstance(others, list) else []
         return {"id": self.tasks.start([t[:4000] for t in texts], live=body.get("preview") is not True)}
@@ -90,7 +91,7 @@ class App:
     def step(self, body: dict) -> dict:
         text = body.get("text")
         if not isinstance(text, str) or not text.strip() or len(text) > 2000:
-            raise Refused("할 일을 말해 주세요.")
+            raise Refused(t("할 일을 말해 주세요.", "Say what to do."))
         return {"id": self.tasks.take_step(text.strip(), live=body.get("preview") is not True)}
 
     def confirm(self, body: dict) -> dict:
@@ -102,6 +103,9 @@ class App:
             self.settings.active = self._ai(body)
         if "confirm" in body:
             self.settings.confirm = body["confirm"] is True
+        if body.get("language") in LANGUAGES:
+            self.settings.language = body["language"]
+            use(self.settings.language)
         self.settings.save()
         threading.Thread(target=self.tasks.warm, daemon=True).start()
         self.tasks.bump()
@@ -113,11 +117,11 @@ class App:
         model = str(body.get("model") or "").strip()
         key = str(body.get("key") or "").strip()
         if method not in METHODS or (model and not MODEL_NAME.match(model)):
-            raise Refused("모델 이름을 확인해 주세요.")
+            raise Refused(t("모델 이름을 확인해 주세요.", "Check the name of the model."))
         if method == "api":
             used = key or self.settings.key(name)
             if not used:
-                raise Refused("API 키를 입력해 주세요.")
+                raise Refused(t("API 키를 입력해 주세요.", "Enter an API key."))
             problem = connections.check_key(name, used, model or self.settings.model(name, "api"))
         else:
             problem = connections.check_cli(name)
@@ -129,7 +133,7 @@ class App:
     def models(self, body: dict) -> dict:
         name, method = self._ai(body), body.get("method")
         if method not in METHODS:
-            raise Refused("연결 방법을 선택해 주세요.")
+            raise Refused(t("연결 방법을 선택해 주세요.", "Choose how to connect."))
         key = str(body.get("key") or "").strip() or (self.settings.key(name) if method == "api" else "")
         if method == "api" and not key:
             return {"models": []}
@@ -189,7 +193,7 @@ class App:
             self.tasks.bump()
         elif action == "show":
             if not self.show():
-                raise Refused("위젯을 열지 못했습니다.")
+                raise Refused(t("위젯을 열지 못했습니다.", "The widget could not be opened."))
         elif action == "quit":
             self.desktop.close_widget()
             self.quit.set()
@@ -230,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         length = self.headers.get("Content-Length") or "0"
         if length.isdigit() and int(length) <= 65536:
             self.rfile.read(int(length))  # closing with unread data would cut off the answer
-        self._json(403, {"error": "허용되지 않은 요청입니다."})
+        self._json(403, {"error": t("허용되지 않은 요청입니다.", "This request is not allowed.")})
         return False
 
     def _body(self) -> dict | None:
@@ -245,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             pass
         self.close_connection = True
-        self._json(400, {"error": "잘못된 요청입니다."})
+        self._json(400, {"error": t("잘못된 요청입니다.", "This request is not valid.")})
         return None
 
     def do_GET(self) -> None:

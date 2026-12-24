@@ -7,6 +7,7 @@ import re
 import time
 from typing import AsyncIterator, Sequence
 
+from ...lang import t
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
@@ -116,10 +117,10 @@ class GeminiProvider:
         if wait > MINUTE_S:
             return False
         if wait > 0:
-            self.notice(f"사용 한도 때문에 {wait:.0f}초 기다리는 중…")
+            self.notice(t(f"사용 한도 때문에 {wait:.0f}초 기다리는 중…", f"Usage limit: waiting {wait:.0f} s…"))
             await asyncio.sleep(wait)
         elif model != self.model:
-            self.notice(f"한도가 차서 {model} 모델로 이어서 하는 중…")
+            self.notice(t(f"한도가 차서 {model} 모델로 이어서 하는 중…", f"Usage limit: going on with {model}…"))
         if model != self.model:
             self._use(model)
         return True
