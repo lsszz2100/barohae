@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import io
+from typing import Callable
 
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 THUMB = (96, 60)
+DETAIL = (480, 270)
+DETAIL_STEP = 24  # brightness, 0..255
+DETAIL_PIXELS = 10  # more than a text cursor, less than a checkbox
+Area = tuple[float, float, float, float]  # parts of the width and height
 
 
 def fit_size(width: int, height: int, max_edge: int) -> tuple[int, int]:
@@ -46,11 +51,26 @@ def diff_score(a: Image.Image | None, b: Image.Image) -> float:
 
 class ChangeGate:
 
-    def __init__(self, threshold: float = 1.5, heartbeat_s: float = 2.0):
+    def __init__(
+        self, threshold: float = 1.5, heartbeat_s: float = 2.0, ignore: Callable[[], Area | None] | None = None
+    ):
         self.threshold = threshold
         self.heartbeat_s = heartbeat_s
         self.last_thumb: Image.Image | None = None
         self.last_kept_t: float | None = None
+        self.ignore = ignore  # our own window on the screen
+        self.last_detail: Image.Image | None = None
+        self.touched = False  # something small changed, such as one button
+
+    def _touched(self, detail: Image.Image) -> bool:
+        if self.last_detail is None:
+            return False
+        difference = ImageChops.difference(self.last_detail, detail)
+        if area := self.ignore and self.ignore():
+            left, top, right, bottom = area
+            box = (left * DETAIL[0] - 1, top * DETAIL[1] - 1, right * DETAIL[0] + 1, bottom * DETAIL[1] + 1)
+            ImageDraw.Draw(difference).rectangle(box, fill=0)
+        return sum(difference.histogram()[DETAIL_STEP:]) >= DETAIL_PIXELS
 
     def check(self, img: Image.Image, t: float) -> tuple[bool, bool, float]:
         """Return (keep, changed, score)."""
@@ -58,8 +78,11 @@ class ChangeGate:
         score = diff_score(self.last_thumb, th)
         changed = score >= self.threshold
         heartbeat = self.last_kept_t is None or (t - self.last_kept_t) >= self.heartbeat_s
-        keep = changed or heartbeat
+        detail = img.convert("L").resize(DETAIL, Image.Resampling.BILINEAR)
+        self.touched = self._touched(detail)
+        keep = changed or heartbeat or self.touched
         if keep:
             self.last_thumb = th
+            self.last_detail = detail
             self.last_kept_t = t
         return keep, changed, score

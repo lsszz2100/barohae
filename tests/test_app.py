@@ -1054,3 +1054,50 @@ def test_what_is_said_while_a_task_starts_is_kept_for_it():
     made.brain = SimpleNamespace(take_note=taken.append)
     made.take_notes()
     assert taken == ["저장해줘"] and not made.notes
+
+
+def test_filling_in_a_form_is_not_taken_for_sending_messages():
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain.executor = SimpleNamespace(named={(10, 20): "Pick up at 12:30", (30, 40): "Send"})
+    brain.gate, brain._sent = SimpleNamespace(confirmations=False), [(1, ("return", "chat", "hi"))]
+    click = lambda x, y: SimpleNamespace(verb="click", args={"x": x, "y": y})  # noqa: E731
+    assert not brain._sends(click(10, 20), []) and brain._sends(click(30, 40), [])
+    verdict = object()
+    assert brain._resend_verdict(click(30, 40), verdict, ("click", "chat", "something else")) is verdict
+
+
+def test_one_changed_button_is_seen_but_not_our_own_widget():
+    from PIL import Image, ImageDraw
+
+    from barohae.engine.capture.gate import ChangeGate
+
+    def screen(*boxes):
+        image = Image.new("RGB", (1920, 1080), "white")
+        for box in boxes:
+            ImageDraw.Draw(image).rectangle(box, fill="black")
+        return image
+
+    button, widget, cursor = (300, 500, 400, 530), (800, 10, 1120, 148), (300, 700, 301, 718)
+    gate = ChangeGate(ignore=lambda: (800 / 1920, 10 / 1080, 1120 / 1920, 148 / 1080))
+    gate.check(screen(), 0.0)
+    assert gate.check(screen(cursor), 0.1)[0] is False
+    assert gate.check(screen(widget), 0.2)[1] in (True, False) and not gate.touched
+    gate.check(screen(), 0.3)
+    keep, changed, _ = gate.check(screen(button), 0.4)
+    assert keep and not changed and gate.touched
+
+
+@pytest.mark.parametrize("reacts", [True, False])
+def test_a_small_reaction_ends_the_task_without_another_turn(monkeypatch, reacts):
+    async def base(self):
+        await asyncio.sleep(1)
+        self.feedback.append("No visible screen change")
+        return True
+
+    monkeypatch.setattr(planner.Brain, "_settle", base)
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain._last_dispatch_t, brain.feedback, brain._done_summary = 1.0, [], "done"
+    brain.ring = SimpleNamespace(last_touched_t=1.2 if reacts else 0.9)
+    began = time.monotonic()
+    assert asyncio.run(brain._settle()) is not reacts
+    assert (time.monotonic() - began < 0.8) is reacts and bool(brain.feedback) is not reacts

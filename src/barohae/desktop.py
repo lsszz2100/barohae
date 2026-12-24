@@ -223,6 +223,17 @@ class Desktop:
         rect = _page(hwnd)
         return rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom
 
+    def widget_area(self, display) -> tuple[float, float, float, float] | None:
+        """Where the widget is on a display, in parts of its width and height."""
+        hwnd = self.find_widget() if WINDOWS else None
+        if not hwnd or _u.IsIconic(hwnd):
+            return None
+        rect = _page(hwnd)
+        return (
+            (rect.left - display.x) / display.width_pt, (rect.top - display.y) / display.height_pt,
+            (rect.right - display.x) / display.width_pt, (rect.bottom - display.y) / display.height_pt,
+        )  # fmt: skip
+
     def front_exe(self) -> str | None:
         return _exe(self.target) or None if WINDOWS and self.target else None
 

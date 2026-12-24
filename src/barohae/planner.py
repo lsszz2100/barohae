@@ -11,12 +11,14 @@ from .durations import lasting, repeating
 from .elements import ITEMS, ScreenReader, lines
 from .engine.act.executor import INPUT_VERBS
 from .engine.brain import Brain
+from .engine.brain.loop import SEND_TARGET
 from .executor import tell
 
 AFTER_ANSWER_S = 1.0
 GLANCE_S = 1.5  # how old a look taken while the user was speaking may be
 LOOK_AGAIN_S = (1.5, 3.0)  # before believing that something failed: a second and a third look
 MAX_LOOKS = 6
+TOUCH_S = 0.3  # after the first small reaction, before a finished task is believed
 OTHER_WAYS = 2  # times the model is sent back to try another way before "it cannot be done" is accepted
 REPEAT_WAIT_MS = 10000
 CANNOT = "할 수 없"
@@ -119,6 +121,41 @@ class WidgetBrain(Brain):
             self.acted, self.looks, self.acted_since_way = True, 0, True
             self.did.append("type text" if cmd.verb == "type" else cmd.raw)
         await super()._dispatch(cmd, timing, frame, assessment, plan)
+
+    def _sends(self, cmd, focused):
+        """A click on something whose name is known sends only if the name says so."""
+        name = self.executor.named.get((cmd.args.get("x"), cmd.args.get("y"))) if cmd.verb in ("click", "double") else None
+        return bool(SEND_TARGET.search(name)) if name else super()._sends(cmd, focused)
+
+    def _resend_verdict(self, cmd, v, sends):
+        """Without approval questions, only the very same message to the same place is held back."""
+        if not self.gate.confirmations and sends not in [key for _, key in self._sent]:
+            return v
+        return super()._resend_verdict(cmd, v, sends)
+
+    async def _settle(self) -> bool:
+        """One changed button is a reaction too. Without this the model is told that its click did nothing."""
+        since, said = self._last_dispatch_t, len(self.feedback)
+        waiting, first = asyncio.ensure_future(super()._settle()), None
+        try:
+            while self._done_summary is not None and not waiting.done():
+                if self._touched(since):
+                    first = first or time.monotonic()
+                    if time.monotonic() - first > TOUCH_S:
+                        self._last_mutating_cmd = None
+                        return False
+                await asyncio.wait([waiting], timeout=0.04)
+            no_change = await waiting
+        finally:
+            waiting.cancel()
+        if no_change and self._touched(since):
+            del self.feedback[said:]
+            return False
+        return no_change
+
+    def _touched(self, since: float | None) -> bool:
+        seen = self.ring.last_touched_t
+        return since is not None and seen is not None and seen > since
 
     def _stop_on_refused(self, cmd, why):
         """An app that is not known by that name can still be found another way."""

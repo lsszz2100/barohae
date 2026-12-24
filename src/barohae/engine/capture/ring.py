@@ -20,6 +20,7 @@ class FrameRing:
         self._seq = 0
         self.last_changed_t: float | None = None
         self.changes = 0
+        self.last_touched_t: float | None = None  # also a change too small to count as one
 
     def push(self, frame: Frame, *, seq: int | None = None) -> Frame:
         with self._lock:
@@ -29,6 +30,8 @@ class FrameRing:
             if frame.changed:
                 self.last_changed_t = frame.t
                 self.changes += 1
+            if frame.changed or frame.meta.get("touched"):
+                self.last_touched_t = frame.t
             waiters = self._take_waiters()
         self._wake(waiters)
         return frame

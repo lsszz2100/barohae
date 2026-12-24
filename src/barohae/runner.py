@@ -182,9 +182,11 @@ class Runner:
         when, seen, look = self.look
         if look and seen == job["display"] and time.monotonic() - when < GLANCE_S:
             ring.push(replace(look, t=clock.now()))
+        display = pick_display(config.display)
         capturer = Capturer(
-            make_backend(), pick_display(config.display), clock, ring, fps=config.fps, max_edge=config.max_edge,
-            jpeg_quality=config.jpeg_quality, gate=ChangeGate(config.change_threshold, config.heartbeat_s),
+            make_backend(), display, clock, ring, fps=config.fps, max_edge=config.max_edge,
+            jpeg_quality=config.jpeg_quality,
+            gate=ChangeGate(config.change_threshold, config.heartbeat_s, lambda: self.desktop.widget_area(display)),
             on_capture_lost=capture_lost,
         )  # fmt: skip
         capturer.start()

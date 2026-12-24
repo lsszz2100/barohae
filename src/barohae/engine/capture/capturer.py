@@ -69,7 +69,7 @@ class Capturer:
             display=self.display,
             changed=changed,
             diff=round(score, 2),
-            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
+            meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name, "touched": self.gate.touched},
         )
         self.ring.push(frame)
         if self.on_frame:
