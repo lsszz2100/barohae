@@ -29,7 +29,7 @@ from barohae.settings import Settings
 from barohae.pointer import GLIDE_MAX_S, glide_point, glide_time, picture, step_text
 from barohae.routines import Routines
 from barohae.runner import GIVING_UP, WidgetBrain
-from barohae.tasks import Reply, Tasks
+from barohae.tasks import DONE, Reply, Tasks
 
 
 @pytest.fixture
@@ -533,26 +533,34 @@ globalThis.clearTimeout = (id) => { jobs = jobs.filter((j) => j.id !== id); };
 const until = (t) => { for (;;) { jobs.sort((a, b) => a.at - b.at); if (!jobs[0] || jobs[0].at > t) break; const j = jobs.shift(); now = j.at; j.f(); } now = t; };
 const play = (said) => {
   now = 0; jobs = []; const log = [];
-  const turn = new Turn({ asked: () => false, show() {}, think: (t) => log.push([now, 'think', t]), forget: () => log.push([now, 'forget']), submit: (t) => log.push([now, 'submit', t]) });
+  const turn = new Turn({ asked: () => false, show() {}, think: (t) => log.push([now, 'think', t]), forget: () => log.push([now, 'forget']), step: (t) => log.push([now, 'step', t]), submit: (t) => log.push([now, 'submit', t]) });
   for (const [at, id, text] of said) { until(at); turn.hear(id, text, []); }
   until(60000); return log;
 };
 console.log(JSON.stringify([
   play([[0, 'a', '유튜브 열어줘']]),
-  play([[0, 'a', '네이버 열어줘'], [1200, 'b', '그리고 날씨도 검색해줘']]),
+  play([[0, 'a', '네이버 열어줘'], [1000, 'b', '그리고 날씨도 검색해줘']]),
   play([[0, 'a', '메모장을 열고'], [2800, 'b', '안녕이라고 써줘']]),
   play([[0, 'a', '멈춰']]),
   play([[0, 'a', '유튜브 열어줘'], [900, 'a', '유튜브 열어줘'], [4000, 'a', '유튜브 열어 줘.']]),
   play([[0, 'a', '유튜브 열어줘'], [4000, 'a', '유튜브 열어줘 소리도 키워줘']]),
+  play([[0, 'a', '구글 탭을'], [300, 'a', '구글 탭을 열고'], [600, 'a', '구글 탭을 열고 네이버에'], [900, 'a', '구글 탭을 열고 네이버에 접속해']]),
+  play([[0, 'a', '세 시간 뒤에 알려줘']]),
+  play([[0, 'a', '카톡 보내고 창 닫아줘']]),
+  play([[0, 'a', '크롬 열고 싶어']]),
+  play([[0, 'a', '네이버 접속해'], [3000, 'a', '네이버 접속해 줘']]),
 ]));
 """
     done = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
-    simple, goes_on, pause, stop, revised, more = json.loads(done.stdout)
-    assert simple == [[450, "think", "유튜브 열어줘"], [2000, "submit", "유튜브 열어줘"]]
+    simple, goes_on, pause, stop, revised, more, steps, later, careful, wish, tail = json.loads(done.stdout)
+    assert simple == [[450, "think", "유튜브 열어줘"], [1200, "submit", "유튜브 열어줘"]]
     assert [e[1] for e in goes_on] == ["think", "forget", "think", "submit"]
-    assert goes_on[-1] == [3200, "submit", "네이버 열어줘 그리고 날씨도 검색해줘"]
-    assert [e[1:] for e in pause if e[1] == "submit"] == [["submit", "메모장을 열고 안녕이라고 써줘"]]
+    assert goes_on[-1] == [2200, "submit", "네이버 열어줘 그리고 날씨도 검색해줘"]
+    assert pause[0] == [450, "step", "메모장을 열고"] and pause[-1][1:] == ["submit", "안녕이라고 써줘"]
+    assert steps[0] == [600, "step", "구글 탭을 열고"] and steps[-1] == [2100, "submit", "네이버에 접속해"]
+    assert not any(e[1] == "step" for e in later + careful + wish)
+    assert [e[2] for e in tail if e[1] == "submit"] == ["네이버 접속해"]
     assert stop[0][0] <= 150
     assert [e[1] for e in revised] == ["think", "submit"]
     assert [e[2] for e in more if e[1] == "submit"] == ["유튜브 열어줘", "소리도 키워줘"]
@@ -965,3 +973,48 @@ def test_using_another_window_does_not_throw_the_answer_away(monkeypatch):
     brain._turn_commands = 1
     brain.interrupt("user key_down")
     assert seen == ["user mouse_down", "user key_down"]
+
+
+@pytest.mark.parametrize(
+    "said, order",
+    [
+        ("구글 탭을 열고", "구글 탭을 열어"),
+        ("크롬을 연 다음에", "크롬을 열어"),
+        ("뉴스 검색하고", "뉴스 검색해"),
+        ("이 창 닫고 그리고", "이 창 닫아"),
+        ("보고서 정리해줘", "보고서 정리해줘"),
+    ],
+)
+def test_a_step_becomes_an_order_of_its_own(said, order):
+    assert instant.order(said) == order
+
+
+def test_a_step_runs_at_once_and_the_next_one_joins_it(tasks, monkeypatch):
+    monkeypatch.setattr(tasks, "ready", lambda: True)
+    monkeypatch.setattr("barohae.tasks.WINDOWS", True)
+    done = []
+    monkeypatch.setattr(tasks, "_instant", lambda todo: done.append(todo.url))
+    assert tasks.draft("구글 탭을 열어") == DONE
+    tasks.take_step("네이버 열고")
+    assert done == ["https://www.google.com/", "https://www.naver.com/"]
+    tasks.take_step("뉴스 검색하고")
+    tasks.start(["첫 번째 기사 눌러줘"])
+    assert tasks.worker.sent[-2]["run"]["text"].endswith("뉴스 검색해")
+    assert tasks.worker.sent[-1] == {"note": "첫 번째 기사 눌러줘"}
+
+
+def test_what_the_user_adds_does_not_waste_the_answer(monkeypatch):
+    stopped = []
+    monkeypatch.setattr(WidgetBrain, "interrupt", lambda self, reason, *_: stopped.append(reason))
+    brain = WidgetBrain.__new__(WidgetBrain)
+    brain.task, brain.feedback = "뉴스 검색해", []
+    brain.take_note("첫 번째 기사 눌러줘")
+    assert not stopped and runner.NOTED in brain.feedback[0]
+    brain.take_note("아니 날씨 말고 뉴스")
+    assert stopped == ["needs_replan"]
+
+
+def test_apps_are_known_by_their_english_names(monkeypatch):
+    monkeypatch.setattr(apps, "installed", lambda: {"googlechrome": "Chrome"})
+    assert apps.find("chrome") == apps.find("크롬") == "shell:AppsFolder\\Chrome"
+    assert apps.find("notepad") == "notepad.exe" and not apps.find("nothing like this")

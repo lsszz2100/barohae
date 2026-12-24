@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="Barohae. Say it. It is already happening.">
+  <defs>
+    <radialGradient id="g1" cx="0" cy="0" r="1"><stop offset="0" stop-color="#24345f"/><stop offset="1" stop-color="#24345f" stop-opacity="0"/></radialGradient>
+    <radialGradient id="g2" cx="1" cy="1" r="1"><stop offset="0" stop-color="#46308a"/><stop offset="1" stop-color="#46308a" stop-opacity="0"/></radialGradient>
+    <linearGradient id="a" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5ee7df"/><stop offset=".5" stop-color="#6ea8ff"/><stop offset="1" stop-color="#a07bff"/></linearGradient>
+    <radialGradient id="o" cx=".32" cy=".28" r=".8"><stop offset="0" stop-color="#8f9dd0"/><stop offset=".7" stop-color="#1a2348"/></radialGradient>
+  </defs>
+  <g font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+    <rect width="1200" height="420" rx="28" fill="#0b1020"/>
+    <rect width="1200" height="420" rx="28" fill="url(#g1)"/>
+    <rect width="1200" height="420" rx="28" fill="url(#g2)"/>
+    <text x="72" y="186" font-size="84" font-weight="700" letter-spacing="-3" fill="#eef2ff">Barohae</text>
+    <text x="76" y="238" font-size="27" fill="#c5cff0">Say it. It is already happening.</text>
+    <text x="76" y="280" font-size="19" fill="#9aa6c8">A voice widget that works your Windows PC for you.</text>
+    <g font-size="15" fill="#eef2ff" text-anchor="middle">
+      <rect x="76" y="312" width="92" height="34" rx="17" fill="#ffffff" fill-opacity=".09"/><text x="122" y="334">Claude</text>
+      <rect x="180" y="312" width="72" height="34" rx="17" fill="#ffffff" fill-opacity=".09"/><text x="216" y="334">GPT</text>
+      <rect x="264" y="312" width="92" height="34" rx="17" fill="#ffffff" fill-opacity=".09"/><text x="310" y="334">Gemini</text>
+    </g>
+    <g transform="translate(690 112)">
+      <rect width="430" height="186" rx="26" fill="#111935" stroke="#ffffff" stroke-opacity=".16"/>
+      <circle cx="48" cy="48" r="25" fill="url(#a)"/><circle cx="48" cy="48" r="21" fill="url(#o)"/>
+      <g stroke="#eef2ff" stroke-width="2.4" stroke-linecap="round" fill="none"><rect x="44" y="36" width="8" height="14" rx="4"/><path d="M39 47a9 9 0 0 0 18 0M48 56v5"/></g>
+      <text x="88" y="45" font-size="19" font-weight="700" fill="#eef2ff">Barohae</text>
+      <text x="88" y="65" font-size="14" fill="#5ee7df">Listening</text>
+      <text x="26" y="106" font-size="14" fill="#9aa6c8">“Open Google, then go to Naver”</text>
+      <g font-size="16" font-weight="600" fill="#eef2ff"><text x="26" y="134">✓ Google is open</text><text x="26" y="160">→ Opening Naver…</text></g>
+    </g>
+    <path d="M1060 268l0 46 12-11 9 20 9-4-9-20 16-1z" fill="url(#a)" stroke="#0b1020" stroke-width="2.5" stroke-linejoin="round"/>
+  </g>
+</svg>

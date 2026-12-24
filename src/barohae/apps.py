@@ -16,12 +16,17 @@ FOLDERS = {
     "음악": "My Music", "동영상": "My Video", "내pc": "MyComputerFolder", "내컴퓨터": "MyComputerFolder",
     "휴지통": "RecycleBinFolder",
 }  # fmt: skip
+PROGRAMS = {
+    "notepad": "notepad.exe", "calculator": "calc.exe", "calc": "calc.exe", "paint": "mspaint.exe", "explorer": "explorer.exe",
+    "fileexplorer": "explorer.exe", "taskmanager": "taskmgr.exe", "settings": "ms-settings:",
+}  # fmt: skip
 ALIAS = {
-    "크롬": "googlechrome", "구글크롬": "googlechrome", "엣지": "microsoftedge", "에지": "microsoftedge",
+    "크롬": "googlechrome", "구글크롬": "googlechrome", "chrome": "googlechrome", "edge": "microsoftedge", "엣지": "microsoftedge", "에지": "microsoftedge",
     "웨일": "네이버웨일", "카톡": "카카오톡", "텔레그램": "telegram", "디스코드": "discord", "피그마": "figma",
     "엑셀": "excel", "워드": "word", "파워포인트": "powerpoint", "피피티": "powerpoint", "아웃룩": "outlook",
     "비주얼스튜디오코드": "visualstudiocode", "브이에스코드": "visualstudiocode", "스팀": "steam", "줌": "zoom",
     "슬랙": "slack", "노션": "notion", "포토샵": "adobephotoshop", "프리미어": "adobepremierepro", "커서": "cursor",
+    "kakaotalk": "카카오톡", "whale": "네이버웨일", "vscode": "visualstudiocode", "code": "visualstudiocode",
 }  # fmt: skip
 _NOT_AN_APP = re.compile(r"uninstall|제거|삭제|manual|documentation|website|웹페이지|faq|release notes", re.I)
 _lock = threading.Lock()
@@ -65,6 +70,8 @@ def find(name: str) -> str:
     wanted = re.sub(r"(?:폴더|앱|어플|프로그램)$", "", _norm(name))
     if wanted in FOLDERS:
         return f"shell:{FOLDERS[wanted]}"
+    if wanted in PROGRAMS:
+        return PROGRAMS[wanted]
     apps = installed()
     wanted = ALIAS.get(wanted, wanted)
     if len(wanted) < 2:

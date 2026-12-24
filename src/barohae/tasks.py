@@ -42,6 +42,7 @@ def _same(a: str, b: str) -> bool:
 
 
 SPARING_S = 3600
+DONE = -1  # a draft that needed no AI and was carried out
 
 
 class Reply:
@@ -313,16 +314,25 @@ class Tasks:
         with self.one:
             if self.drafted and not _same(self.drafted, text):
                 self._halt()
-            if not text or self.running or not self.ready() or time.monotonic() < self.sparing_until:
+            if not text or self.running or self.routines.about(text):
                 return 0
-            if (WINDOWS and instant.pick([text], self.desktop.front_exe())[1]) or self.routines.about(text):
-                return 0  # quick enough without the AI
+            if live and WINDOWS and (todo := instant.match(text, self.desktop.front_exe())):
+                self._begin(text)  # clear and quick: done while the user may still be speaking
+                self._instant(todo)
+                self.bump()
+                return DONE
+            if not self.ready() or time.monotonic() < self.sparing_until:
+                return 0
             self._begin(text)
             self.drafted = text
             self._run(text, live, [], held=True)
             if not self.running:
                 self.drafted = ""
             return self.id
+
+    def take_step(self, text: str, live: bool = True) -> int:
+        """The user settled one step ("구글 탭을 열고 ...") and speaks on: carry it out now."""
+        return self.start([instant.order(text)], live=live)
 
     def _recent(self) -> str:
         """The last real request, for "register what we just did"."""

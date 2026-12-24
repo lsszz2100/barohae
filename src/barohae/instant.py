@@ -55,7 +55,7 @@ _BROWSER_AND_TAB = re.compile(
     rf"(?:그리고\s*)?(?:거기(?:에|서|에서|에다가?)?\s*)?{_TAB}{_OPEN}$"
 )
 _SITE = re.compile(
-    rf"^{_BROWSER}(?:{_TAB}(?:에|에서|로)?\s*)?(?P<site>{_names})(?:\s*(?:사이트|홈페이지|창))?(?:을|를|에|로)?\s*{_OPEN}$"
+    rf"^{_BROWSER}(?:{_TAB}(?:에|에서|로)?\s*)?(?P<site>{_names})(?:\s*(?:사이트|홈페이지|창|탭|텝))?(?:을|를|에|으로|로)?\s*(?:하나\s*)?{_OPEN}$"
 )
 _SEARCH = re.compile(
     rf"^{_BROWSER}(?P<site>{'|'.join(SEARCH)})(?:에서|에)\s*(?P<query>.+?)(?:을|를)?\s*(?:검색|찾아)(?:해)?(?:\s*(?:줘|줘요|봐|봐요|주세요))?$"
@@ -125,6 +125,32 @@ def match(text: str, front_exe: str | None = None) -> Instant | None:
     if (m := _ANY_APP.match(s)) and (found := apps.find(m["app"])):
         return Instant(f"{m['app']} 열었습니다.", app=found)
     return None
+
+
+# "열고", "열어서", "연 다음에": a step that is settled although the sentence goes on.
+_STEPS = [
+    (r"(?:열고|열어서|연\s*(?:다음|뒤|후)에?|열어\s*놓고|열어\s*두고)", "열어"),
+    (r"(?:켜고|켜서|켠\s*(?:다음|뒤|후)에?)", "켜"),
+    (r"(?:띄우고|띄워서|띄운\s*(?:다음|뒤|후)에?)", "띄워"),
+    (r"(?:틀고|틀어서)", "틀어"),
+    (r"(?:닫고|닫아서|닫은\s*(?:다음|뒤|후)에?)", "닫아"),
+    (r"(?:들어가고|들어가서|들어간\s*(?:다음|뒤|후)에?)", "들어가"),
+    (r"(?:내리고|내려서)", "내려"),
+    (r"(?:키우고)", "키워"),
+    (r"(?:줄이고)", "줄여"),
+    (r"(?:하고|해서|한\s*(?:다음|뒤|후)에?)", "해"),
+]
+_STEPS = [(re.compile(rf"\s*{ending}$"), " " + word) for ending, word in _STEPS]
+
+
+def order(text: str) -> str:
+    """The step as an order of its own: "구글 탭을 열고" -> "구글 탭을 열어"."""
+    s = re.sub(r"\s*(?:그리고|그다음에?)$", "", text.strip())
+    for ending, word in _STEPS:
+        if ending.search(s):
+            s = ending.sub(word, s).strip()
+            return re.sub(r"(검색|접속|실행|이동|클릭|입력|저장|복사|선택|새로고침|재생) 해$", r"\1해", s)
+    return s
 
 
 def pick(texts: list[str], front_exe: str | None = None) -> tuple[str, Instant | None]:

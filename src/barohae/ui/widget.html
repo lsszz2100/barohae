@@ -2,15 +2,15 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<title>바로해 Barohae</title>
+<title>Barohae</title>
 <link rel="icon" href="/icon.png">
 <style>
   :root { --text: #eef2ff; --soft: #9aa6c8; --line: #ffffff17; --glass: #ffffff0d; --a: #6ea8ff; --b: #a07bff; --c: #5ee7df; }
   * { box-sizing: border-box; -webkit-user-select: none; user-select: none; }
   html, body { margin: 0; height: 100%; overflow: hidden; }
   body { color: var(--text); font: 13px/1.4 "Pretendard", "Segoe UI Variable", "Malgun Gothic", sans-serif; cursor: default;
-    background: radial-gradient(130% 120% at 0 0, #24345f 0, transparent 55%), radial-gradient(120% 130% at 100% 100%, #35235f 0, transparent 55%), #0b1020;
-    box-shadow: inset 0 0 0 1px #ffffff24; border-radius: 18px; }
+    background: radial-gradient(416px 166px at 0 0, #24345f 0, transparent 55%), radial-gradient(384px 180px at 100% 138px, #35235f 0, transparent 55%), #0b1020;
+    box-shadow: inset 1px 0 #ffffff1f, inset -1px 0 #ffffff1f, inset 0 1px #ffffff24; border-radius: 18px 18px 0 0; }
   main { height: 100%; padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; }
   main[hidden], [hidden] { display: none !important; }
   .bar { display: flex; align-items: center; gap: 2px; }
@@ -76,20 +76,20 @@
 <main id="panel">
   <div class="bar" data-drag>
     <button id="orb" aria-pressed="false" aria-label="음성 듣기" title="음성 듣기"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
-    <div class="grow"><div id="name">바로해</div><div id="state" role="status">연결 중</div></div>
+    <div class="grow"><div id="name">Barohae</div><div id="state" role="status">연결 중</div></div>
     <button class="icon" id="voice" title="음성으로 대답" aria-label="음성으로 대답"><svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM17 9a4 4 0 0 1 0 6"/></svg></button>
     <button class="icon" id="pin" title="이 자리에 고정" aria-label="이 자리에 고정"><svg viewBox="0 0 24 24"><path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7"/></svg></button>
     <button class="icon" id="gear" title="설정" aria-label="설정"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
     <button class="icon" id="mini" title="내리기" aria-label="내리기"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
     <button class="icon" id="quit" title="끝내기" aria-label="끝내기"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
   </div>
-  <div id="talk" aria-live="polite"><div id="you"></div><div id="reply">무엇을 해드릴까요?</div></div>
   <div class="pill" id="ask" hidden><span id="what"></span><button class="btn main" id="yes">승인</button><button class="btn" id="no">거절</button></div>
   <form class="pill" id="form">
     <input id="text" autocomplete="off" placeholder="말하거나 입력하세요" aria-label="할 일">
     <button class="round stop" type="button" id="stop" aria-label="멈추기" title="멈추기" hidden><svg viewBox="0 0 24 24"><rect x="8" y="8" width="8" height="8" rx="1.5" fill="currentColor"/></svg></button>
     <button class="round" id="send" aria-label="보내기" title="보내기"><svg viewBox="0 0 24 24"><path d="M12 19V6M6 11l6-6 6 6"/></svg></button>
   </form>
+  <div id="talk" aria-live="polite"><div id="you"></div><div id="reply">무엇을 해드릴까요?</div></div>
 </main>
 
 <main id="settings" hidden>
@@ -125,10 +125,10 @@ const OWN = [
   ['voice-on', /^(이제)?(다시)?(말로대답해|소리내서말해|소리내서읽어|말해도돼)(줘|라|주세요)?$/],
 ];
 const own = (t) => (OWN.find(([, words]) => words.test(t)) || [])[0];
-const ENDING = /(줘|줘요|봐|봐요|해|해라|라고|라니까|세요|까|니|냐|나요|침|멈춰|그만|중지|정지|취소|승인|거절)$/;
+const ENDING = /(들어가|접속|실행|줘|줘요|봐|봐요|해|해라|라고|라니까|세요|까|니|냐|나요|침|멈춰|그만|중지|정지|취소|승인|거절)$/;
 const NAMES = { claude: 'Claude', gpt: 'GPT', gemini: 'Gemini' };
 let notice = '', listening = false, rec = null, speakOn = localStorage.getItem('mute') !== '1', pinned = true, running = false;
-let ownDone = null, question = null, version = -1, shown = null, spoken = '', spokenUntil = 0;
+let speaking = 0, ownDone = null, question = null, version = -1, shown = null, spoken = '', spokenUntil = 0;
 
 async function post(path, body) {
   const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
@@ -140,7 +140,7 @@ const win = (action, more) => post('/api/window', { action, ...more }).catch(() 
 
 function say(text) {
   $('reply').textContent = text;
-  if (!speakOn || !text) return;
+  if (!speakOn || !text || Date.now() - speaking < 1000) return;   // do not talk over the user
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = 'ko-KR'; u.rate = 1.25;
@@ -212,18 +212,20 @@ function show(d) {
   } else if (!q) { question = null; $('ask').hidden = true; }
   $('pin').classList.toggle('on', pinned); $('pin').setAttribute('aria-pressed', pinned);
   $('pin').title = pinned ? '이 자리에 고정됨 (누르면 풀림)' : '이 자리에 고정';
-  $('stop').hidden = !running;
+  $('stop').hidden = !running; measure();
   $('state').textContent = notice || NAMES[d.ai] + ' · ' + (q ? '승인 대기' : running ? d.step || '작업 중' : !d.ready ? '준비 중' : listening ? '듣는 중' : '대기 중');
   $('panel').className = q ? 'asking' : running ? 'running' : listening ? 'listening' : '';
 }
-// The window grows downwards with a long answer, and shrinks again with the next short one.
+// The window grows downwards with a long answer, and shrinks again with the next short one. The answer comes last, so
+// that nothing above it moves meanwhile.
 const SMALL = 138, AROUND_TALK = 94;
 let height = SMALL;
-new ResizeObserver(() => {
+new ResizeObserver(measure).observe($('reply'));
+function measure() {
   if ($('panel').hidden) return;
-  const need = Math.max(SMALL, Math.ceil(AROUND_TALK + $('you').offsetHeight + $('reply').offsetHeight + 2));
+  const need = Math.max(SMALL, Math.ceil(AROUND_TALK + $('you').offsetHeight + $('reply').offsetHeight + ($('ask').hidden ? 0 : 36) + 2));
   if (need !== height) { height = need; $('talk').scrollTop = 0; win('fit', { height }); }
-}).observe($('reply'));
+}
 let last = null;
 (async function follow() {
   try {
@@ -237,18 +239,25 @@ let last = null;
 
 /* turn-taking */
 // Decides when the user has finished speaking. A pause for thought is not the end of the sentence.
-const PAUSE = { stop: 120, own: 400, answer: 500, finished: 2000, unclear: 2800, unfinished: 4000, think: 450 };
+const PAUSE = { stop: 120, own: 400, answer: 500, step: 450, finished: 1200, careful: 2000, unclear: 2800, unfinished: 4000, think: 450 };
 const UNFINISHED = /(?<!라)(니까|거든)$|(그리고|그다음|그다음에|그래서|그런데|근데|또|음+|어+|그|저|그게|하고|고|서|면|면은|는데|은데|인데|한데|던데|다가|려고|을|를|에|에서|에다|에다가|으로|로|랑|한테|의|와|과|까지|부터|이랑)$/;
+// A step that is settled although the sentence goes on: "구글 탭을 열고 ...". What cannot be undone waits for the end.
+const STEP = /^(.*?\S*(?:열고|열어서|켜고|켜서|띄우고|띄워서|틀고|닫고|들어가고|들어가서|접속하고|접속해서|이동하고|이동해서|실행하고|실행해서|검색하고|검색해서|클릭하고|누르고|눌러서|내리고|선택하고|입력하고|재생하고|키우고|줄이고|새로고침하고|\s(?:연|켠|띄운|닫은|누른|들어간|(?:클릭|검색|접속|실행|이동|입력|선택)한)\s*(?:다음|뒤|후)에?))(?:\s+(.*))?$/;
+const NOT_A_STEP = /^(싶|있|나서|나면|말고|는|난|오|온|갈|가면|보면|보니)/;
+const TAIL = /^(?:줘요?|주세요|주라|봐요?|봐줘|요)(?:\s+|$)/;   // the recogniser completes a word that was already used
+const CAREFUL = /(보내|전송|삭제|지워|지우|결제|구매|주문|송금|게시|업로드|발행|등록)/;
+const REPEATED = /(반복|루틴|마다|계속|동안|이상)/;
 class Turn {
   // think: the words look complete, but may go on. forget: they did go on. submit: the user has finished.
-  constructor(on) { this.on = on; this.pieces = []; this.used = {}; this.last = ''; this.thought = false; }
+  constructor(on) { this.on = on; this.pieces = []; this.used = {}; this.last = ''; this.thought = false; this.whole = ''; }
   text() { return this.pieces.map((p) => p.text).join(' '); }
   static pause(t, asked) {
     if (STOP.test(t)) return PAUSE.stop;
     if (own(t)) return PAUSE.own;
     if (asked && (YES.test(t) || NO.test(t))) return PAUSE.answer;
-    if (/(라고|라니까)$/.test(t)) return PAUSE.finished;
+    if (/(라고|라니까)$/.test(t)) return CAREFUL.test(t) ? PAUSE.careful : PAUSE.finished;
     if (UNFINISHED.test(t)) return PAUSE.unfinished;
+    if (ENDING.test(t) && CAREFUL.test(t)) return PAUSE.careful;
     return ENDING.test(t) ? PAUSE.finished : PAUSE.unclear;
   }
   // The recogniser keeps revising a result after it was used: only what comes after the used part is new.
@@ -256,42 +265,81 @@ class Turn {
     if (!used) return text;
     let n = 0, i = 0;
     while (i < text.length && n < used.length) n += norm(text[i++]).length;
-    const more = text.slice(i).trim();
+    const more = text.slice(i).replace(/^[\s.,!?]+/, '').replace(TAIL, '').trim();
     return norm(text).startsWith(used) || norm(more).length > 2 ? more : '';
+  }
+  // The settled first step of what was said, or null. `more`: the user already goes on speaking.
+  static step(text) {
+    const m = STEP.exec(text);
+    if (!m || CAREFUL.test(m[1]) || REPEATED.test(text) || (m[2] && NOT_A_STEP.test(m[2]))) return null;
+    return { text: m[1], more: !!m[2] };
+  }
+  // These first words were carried out: only what follows is still to be done.
+  took(text) {
+    let n = norm(text).length;
+    this.whole = (this.whole ? this.whole + ' ' : '') + text;
+    for (const p of [...this.pieces]) {
+      const size = norm(p.text).length;
+      if (size <= n) { n -= size; this.used[p.id] = norm(p.raw); this.pieces.shift(); if (!n) break; continue; }
+      const before = this.used[p.id] || '';
+      this.used[p.id] = before + norm(p.text).slice(0, n);
+      p.text = Turn.rest(p.raw, this.used[p.id]);
+      break;
+    }
+    clearTimeout(this.end); clearTimeout(this.early); clearTimeout(this.soon);
+    this.last = ''; this.thought = false;
+    if (norm(this.text())) this.listen();
   }
   hear(id, raw, others) {
     const text = Turn.rest(raw, this.used[id]);
     const old = this.pieces.find((p) => p.id === id);
     if (old) Object.assign(old, { text, raw, others }); else if (norm(text)) this.pieces.push({ id, text, raw, others });
+    this.listen();
+  }
+  listen() {
     const all = this.text(), t = norm(all);
     if (!t || t === this.last) return;   // the same words again: the pause goes on
     this.last = t;
     if (this.thought) { this.thought = false; this.on.forget(); }
-    clearTimeout(this.end); clearTimeout(this.early);
+    clearTimeout(this.end); clearTimeout(this.early); clearTimeout(this.soon);
     this.on.show(all);
+    const step = this.on.asked() ? null : Turn.step(all);
+    if (step) {
+      const go = () => { this.on.step(step.text); this.took(step.text); };
+      if (step.more) return go();
+      this.soon = setTimeout(go, PAUSE.step);
+      return;
+    }
     const wait = Turn.pause(t, this.on.asked());
-    if (wait === PAUSE.finished) this.early = setTimeout(() => { this.thought = true; this.on.think(all); }, PAUSE.think);
+    if (wait === PAUSE.finished || wait === PAUSE.careful) this.early = setTimeout(() => { this.thought = true; this.on.think(all); }, PAUSE.think);
     this.end = setTimeout(() => this.finish(), wait);
   }
   finish() {
     clearTimeout(this.early);
     const all = this.text(), one = this.pieces.length === 1 && !this.used[this.pieces[0].id];
+    const whole = this.whole ? this.whole + ' ' + all : '';
+    this.whole = '';
     const others = one ? this.pieces[0].others || [] : [];
     for (const p of this.pieces) this.used[p.id] = norm(p.raw);
     this.pieces = []; this.last = ''; this.thought = false;
-    this.on.submit(all, others);
+    this.on.submit(all, others, whole);
   }
-  clear() { clearTimeout(this.end); clearTimeout(this.early); if (this.thought) this.on.forget(); this.pieces = []; this.last = ''; this.thought = false; }
+  clear() { this.whole = ''; clearTimeout(this.soon); clearTimeout(this.end); clearTimeout(this.early); if (this.thought) this.on.forget(); this.pieces = []; this.last = ''; this.thought = false; }
 }
 /* end turn-taking */
 let sessions = 0, order = Promise.resolve();
 const inOrder = (work) => { order = order.then(work).catch(() => {}); return order; };
 const turn = new Turn({
   asked: () => question !== null,
-  show: (text) => { $('you').textContent = text; glance(); },
-  think: (text) => { if (!running && question === null) inOrder(() => post('/api/draft', { text })); },
+  show: (text) => { speaking = Date.now(); $('you').textContent = text; glance(); },
+  think: (text) => {
+    if (running || question !== null) return;
+    inOrder(async () => { if ((await post('/api/draft', { text })).done) { turn.took(text); turn.whole = ''; } });
+  },
+  step: (text) => { quiet(); $('you').textContent = text; shown = ''; inOrder(() => post('/api/step', { text })); },
   forget: () => inOrder(() => post('/api/draft', { text: '' })),
-  submit: (text, others) => inOrder(() => submit(text, true, others)),
+  // A routine is registered with all of its words, also those already carried out.
+  submit: (text, others, whole) => inOrder(() => submit(whole && REPEATED.test(text) ? whole : text, true, others)),
 });
 
 function startRec() {

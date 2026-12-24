@@ -215,6 +215,10 @@ class WidgetExecutor(Executor):
         await asyncio.sleep(0.2)  # time to draw
 
 
+NOTED = "The user just said:"
+CHANGES = re.compile(r"말고|취소|그만|아니|대신|잠깐|하지\s*마|바꿔|틀렸|멈춰")
+
+
 class WidgetBrain(Brain):
     desktop: Desktop
     reader: ScreenReader | None = None
@@ -283,6 +287,8 @@ class WidgetBrain(Brain):
             return await super()._turn(turn)
         finally:
             self._too_early()
+            if self._done_summary is not None and any(NOTED in f for f in self.feedback):
+                self._done_summary = None  # the user added something meanwhile
             if self.doubt:
                 await self._look_again(changes)
 
@@ -294,10 +300,22 @@ class WidgetBrain(Brain):
             if assessment is not None:
                 assessment.cancel()
             return
+        if cmd.verb == "done" and any(NOTED in f for f in self.feedback):
+            self._turn_verbs.add("wait")  # the user already asked for the next step: go straight on
+            if assessment is not None:
+                assessment.cancel()
+            return
         if cmd.verb == "open" or (cmd.verb in INPUT_VERBS and cmd.verb not in ("wait", "move")):
             self.acted, self.looks, self.acted_since_way = True, 0, True
             self.did.append("type text" if cmd.verb == "type" else cmd.raw)
         await super()._dispatch(cmd, timing, frame, assessment, plan)
+
+    def _stop_on_refused(self, cmd, why):
+        """An app that is not known by that name can still be found another way."""
+        if cmd.verb == "open":
+            self.interrupt("needs_replan")  # what follows was meant for the window that did not open
+        else:
+            super()._stop_on_refused(cmd, why)
 
     def _gives_up(self, text: str) -> bool:
         if not self.acted or self.cfg.dry_run or not GIVING_UP.search(text) or NEEDS_USER.search(text):
@@ -375,11 +393,13 @@ class WidgetBrain(Brain):
         elif any(word in line for word in ("그만", "말고", "취소")):
             self.lasts, self.repeats = 0, False
         self.feedback.append(
-            f"The user just said: {line!r}. If it changes the task, do that instead. If it is a question, answer it "
+            f"{NOTED} {line!r}. Often it is the next step: do it after what you are doing now. If it changes the "
+            "task, do that instead. If it is a question, answer it "
             "with one short say line and go on with the task in the same reply; answering is not finishing, so write "
             "done only when the earlier request is finished too, unless the user dropped it."
         )
-        self.interrupt("needs_replan")
+        if CHANGES.search(line):
+            self.interrupt("needs_replan")  # what the model is writing now is no longer wanted
 
 
 class Runner:

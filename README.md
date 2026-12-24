@@ -1,60 +1,113 @@
-# 바로해 Barohae
+<div align="center">
 
-말하거나 입력하면 Windows PC를 대신 조작하는 작은 위젯입니다. "유튜브에서 재즈 검색해줘", "메모장에 회의 내용 적어줘"처럼 말하면 바로 실행합니다.
+<img src="docs/banner.svg" alt="Barohae: say it, it is already happening (illustration)" width="100%">
 
-## 할 수 있는 일
+<br>
 
-- **음성·글 명령**: 말이 끝나면 바로 실행하고, 작업 중에도 이어서 말할 수 있습니다.
-- **즉시 명령**: 사이트 열기, 검색, 탭·스크롤·새로고침, 볼륨 조절 등은 AI를 거치지 않습니다.
-- **화면 조작**: 화면과 함께 버튼·링크의 정확한 위치를 읽어 클릭합니다.
-- **이어지는 기억**: 프로그램을 끄기 전까지 앞서 시킨 일과 결과를 기억합니다. AI를 바꿔도 이어지고, 끄면 사라집니다. 아주 오래된 일은 요약만 남습니다.
-- **빠른 반응**: 말하거나 입력하는 동안 화면을 미리 읽어 두고, AI에는 바뀐 내용만 보내 시간과 토큰을 아낍니다.
-- **말 끝 기다리기**: 잠깐 생각하며 쉬는 동안은 기다립니다. 그동안 AI가 미리 생각해 두므로 느려지지 않습니다.
-- **루틴**: "이거 아침 루틴으로 등록해줘"라고 할 때만 저장하고, "아침 루틴 실행해줘"라고 하면 실행합니다. "루틴 목록 보여줘", "아침 루틴 삭제해줘"도 됩니다.
-- **시간 지정**: "이 화면 30초 이상 내려줘", "10분 동안 반복해줘"처럼 말한 시간을 채울 때까지 계속합니다.
-- **모델 선택**: 로그인이나 API 키가 확인되면 쓸 수 있는 모델을 받아와 고를 수 있습니다. Gemini는 무료 키도 됩니다.
-- **작업 과정 보기**: 작업하는 동안 마우스가 목표까지 움직이는 모습과 "클릭: 저장" 같은 현재 단계가 화면에 보입니다.
-- **AI 선택**: Claude, GPT, Gemini를 웹 로그인(CLI) 또는 API 키로 연결합니다.
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-6ea8ff?style=flat-square)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-a07bff?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-5ee7df?style=flat-square)](LICENSE)
 
-## 설치
+**English** · [한국어](README.ko.md)
 
-Windows 10/11, [Python 3.11 이상](https://www.python.org/downloads/), Microsoft Edge 또는 Chrome이 필요합니다.
+</div>
 
-1. 이 저장소를 내려받습니다.
-2. `setup.bat`을 실행합니다. 바탕 화면과 시작 메뉴에 아이콘이 생깁니다.
-3. Barohae를 실행하고, 위젯의 설정 버튼에서 AI를 연결합니다.
+**Barohae** (Korean for *"do it right away"*) is a small always-on-top widget that works your Windows PC for you. Speak or type, and it opens, clicks, types and searches, using the AI you choose.
 
-| AI | 웹 로그인에 필요한 프로그램 | API 키 발급 |
-|---|---|---|
-| Claude | Claude Code | console.anthropic.com |
-| GPT | Codex CLI | platform.openai.com |
-| Gemini | Gemini CLI | aistudio.google.com |
+It does not wait for you to finish. Say *"open Google and go to Naver"* and Google is opening while you are still talking.
 
-설정에서 **확인하고 사용**을 누르면 로그인이나 키가 실제로 유효한지 확인한 뒤에만 저장합니다. 구독 로그인을 다른 프로그램에서 쓰는 조건은 각 회사 약관을 확인해 주세요. 확실하지 않으면 API 키를 권합니다.
+> [!NOTE]
+> Speech recognition, quick commands and the interface are currently in **Korean**.
 
-## 사용
+## Highlights
 
-- 둥근 버튼을 누르면 듣기 시작합니다. "멈춰"라고 말하거나 정지 버튼, 또는 `Esc`를 두 번 누르면 멈춥니다.
-- 마우스를 직접 움직이면 사용자가 우선입니다.
-- 위쪽 빈 곳을 끌면 위젯을 옮길 수 있습니다.
+| | |
+|---|---|
+| ⚡ **Acts while you speak** | Every settled step starts at once; the next one joins the running task. |
+| 🚀 **Instant commands** | Opening sites and apps, tabs, scrolling and volume need no AI at all. |
+| 🎯 **Precise clicks** | Reads the real position of buttons and links along with the screen. |
+| 🖱️ **Its own pointer** | A glowing arrow shows each step. Your mouse is borrowed only for the moment of a click, then put back. |
+| 🧠 **Remembers the session** | Earlier requests and results stay known until you quit, even when you switch AI. |
+| 🔁 **Routines** | Saved only when you ask to register one, run only when you call it. |
+| ⏱️ **Timed tasks** | "Keep scrolling for 30 seconds" really lasts 30 seconds. |
+| 🛠️ **Tries again** | Looks a second and third time, then tries another way before it says that something cannot be done. |
 
-## 안전과 개인정보
+## How it works
 
-- **기본 설정은 묻지 않고 실행합니다.** 설정의 "보내기·삭제 전에 물어보기"를 켜면 위험한 동작 전에 승인을 받습니다.
-- 작업하는 동안 화면 이미지가 선택한 AI 회사로 전송됩니다. 음성은 브라우저의 음성 인식 서비스가 처리합니다.
-- 화면에 있는 글이 AI를 속이려 할 수 있습니다. 중요한 계정이 열려 있을 때는 승인 기능을 켜 주세요.
-- API 키는 Windows 계정으로 암호화(DPAPI)해 이 PC에만 저장하고, 화면에 다시 표시하지 않습니다.
-- 서버는 이 PC(127.0.0.1)에서만 열리고 다른 웹사이트의 요청을 거부합니다.
-- 작업 기록은 기본적으로 남기지 않습니다. 문제를 찾을 때만 `BAROHAE_LOG=1`로 켭니다.
-
-## 개발
-
+```mermaid
+flowchart LR
+    A["You speak"] --> B{"Is a step settled?"}
+    B -- "not yet" --> A
+    B -- "simple" --> C["Runs at once<br/>no AI"]
+    B -- "needs a look" --> D["Screen + buttons<br/>to your AI"]
+    D --> E["Click · type · open"]
+    E --> F{"Done?"}
+    F -- "no" --> D
+    F -- "yes" --> G["Short answer"]
 ```
+
+Steps that cannot be undone, such as sending, deleting or paying, wait until you have finished the sentence.
+
+## Get started
+
+You need Windows 10 or 11, [Python 3.11+](https://www.python.org/downloads/), and Microsoft Edge or Chrome.
+
+1. Download this repository.
+2. Run `setup.bat`. It adds a Barohae icon to the desktop and the Start menu.
+3. Start Barohae, press the gear, and connect an AI.
+
+### Connect an AI
+
+Sign in on the web or paste an API key. It is saved only after a real check, and then you can pick from the models available to you.
+
+| AI | Program needed for web sign-in | API key |
+|---|---|---|
+| Claude | Claude Code | [console.anthropic.com](https://console.anthropic.com) |
+| GPT | Codex CLI | [platform.openai.com](https://platform.openai.com) |
+| Gemini | Gemini CLI | [aistudio.google.com](https://aistudio.google.com) (free keys work) |
+
+Check each provider's terms before you use a subscription sign-in with another program. If in doubt, use an API key.
+
+## Things to say
+
+| Say | What happens |
+|---|---|
+| "구글 열고 네이버에 접속해" | Opens Google at once, then Naver |
+| "메모장 열고 안녕하세요 써줘" | Opens Notepad and types the text |
+| "이 화면 30초 이상 내려줘" | Scrolls for at least 30 seconds |
+| "이거 아침 루틴으로 등록해줘" | Saves what you just did as a routine |
+| "아침 루틴 실행해줘" | Runs that routine |
+| "멈춰" | Stops right away (or press `Esc` twice) |
+| "음성 끄고 종료해" | Quits Barohae |
+
+The pin fixes the widget where it is. Unpin it to drag it somewhere else.
+
+## Safety and privacy
+
+> [!WARNING]
+> **By default Barohae acts without asking.** Turn on "보내기·삭제 전에 물어보기" in the settings to approve risky actions first, especially while important accounts are open. Text on the screen can try to mislead an AI.
+
+- While a task runs, screenshots go to the AI provider you chose. Speech is handled by the browser's speech recognition service.
+- Free Gemini keys may allow Google to use what is sent to improve its products.
+- API keys are encrypted with your Windows account (DPAPI), stay on this PC and are never shown again.
+- The local server listens only on `127.0.0.1` and refuses requests from other websites.
+- Task logs are off. Set `BAROHAE_LOG=1` only to track down a problem.
+
+## Development
+
+```powershell
 .venv\Scripts\python -m pip install -e .[dev]
 .venv\Scripts\python -m pytest
 .venv\Scripts\ruff check .
 ```
 
-## 라이선스
+| Path | Contents |
+|---|---|
+| `src/barohae/ui` | The widget |
+| `src/barohae/server.py`, `tasks.py` | Local server and task handling |
+| `src/barohae/runner.py`, `pointer.py` | Carrying out tasks and showing the pointer |
+| `src/barohae/engine` | Screen capture, planning and input |
 
-[MIT](LICENSE). 포함된 외부 코드의 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있습니다.
+## License
+
+[MIT](LICENSE). Notices for included code are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

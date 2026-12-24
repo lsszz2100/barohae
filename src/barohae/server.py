@@ -17,7 +17,7 @@ from . import connections
 from .cli_ai import ask_again
 from .desktop import WINDOWS, Desktop
 from .settings import AIS, METHODS, MODEL_NAME, Settings
-from .tasks import Tasks, log_error
+from .tasks import DONE, Tasks, log_error
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("BAROHAE_PORT", "8766"))
@@ -77,7 +77,14 @@ class App:
     def draft(self, body: dict) -> dict:
         """What the user said so far: let the AI think about it, but do nothing. Empty text: forget it."""
         text = str(body.get("text") or "").strip()[:4000]
-        return {"id": self.tasks.draft(text, live=body.get("preview") is not True)}
+        number = self.tasks.draft(text, live=body.get("preview") is not True)
+        return {"id": max(number, 0), "done": number == DONE}
+
+    def step(self, body: dict) -> dict:
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+            raise Refused("할 일을 말해 주세요.")
+        return {"id": self.tasks.take_step(text.strip(), live=body.get("preview") is not True)}
 
     def confirm(self, body: dict) -> dict:
         self.tasks.answer(body.get("id"), body.get("answer") is True)
@@ -255,7 +262,7 @@ class Handler(BaseHTTPRequestHandler):
         actions = {
             "/api/run": self.app.run, "/api/stop": self.app.stop, "/api/confirm": self.app.confirm,
             "/api/options": self.app.options, "/api/connect": self.app.connect, "/api/login": self.app.login, "/api/models": self.app.models,
-            "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/draft": self.app.draft, "/api/window": self.app.window,
+            "/api/forget": self.app.forget, "/api/glance": self.app.glance, "/api/draft": self.app.draft, "/api/step": self.app.step, "/api/window": self.app.window,
         }  # fmt: skip
         if path not in actions:
             self._json(404, {"error": "not found"})

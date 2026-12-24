@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 
-WIDGET_TITLE = "바로해 Barohae"
+WIDGET_TITLE = "Barohae"
 SIZES = {"panel": (320, 138), "settings": (320, 392)}  # at 100 % scaling
 MARGIN = 10
 TALLEST = 0.75  # of the screen
 GROW, SHRINK = 150, 700  # pixels a second: a line of text about every 0.12 s
+PAINT_S = 0.09  # for the browser to draw the taller page
 CORNER = 36
 WINDOWS = sys.platform == "win32"
 
@@ -154,6 +155,7 @@ class Desktop:
         self.widget = None
         self.pinned = False  # the widget stays where it is
         self.pin_place: list[int] | None = None
+        self.visible = 0.0  # height of the page that is not cut away
         self.keeps_top = False  # only the program that owns the widget looks after its place
         self.view = "panel"
         self.sizing = threading.Lock()
@@ -257,7 +259,7 @@ class Desktop:
         """Open an https address in a browser, or a known app, and bring it to the front."""
         exe = app or browser or self.front_exe()
         path = app_path(exe) if exe in {"chrome.exe", "msedge.exe", "whale.exe"} else None
-        if app.startswith("shell:"):
+        if app.startswith(("shell:", "ms-")):
             before = set(_windows())
             os.startfile(app)
             threading.Thread(target=self._raise_new, args=(before,), daemon=True).start()
@@ -379,10 +381,10 @@ class Desktop:
         threading.Thread(target=self._grow, daemon=True).start()
 
     def _grow(self) -> None:
+        """Resize the window once and move only the edge of what is visible: a page that is resized in steps trembles."""
         then = time.monotonic()
-        exact = None
         while True:
-            time.sleep(0.012)
+            _d.DwmFlush()  # the next screen refresh
             now = time.monotonic()
             with self.sizing:
                 hwnd = self.find_widget()
@@ -390,31 +392,41 @@ class Desktop:
                     self.growing = False
                     return
                 scale = (_u.GetDpiForWindow(hwnd) or 96) / 96
-                outer, page, goal = _rect(hwnd), _page(hwnd), self._room(hwnd, scale)
-                shown = page.bottom - page.top
-                exact = shown if exact is None else exact
-                if round(exact) == goal and shown == goal:
-                    self._cut(hwnd, round(CORNER * scale))
+                corner, page, goal = round(CORNER * scale), _page(hwnd), self._room(hwnd, scale)
+                if page.bottom - page.top < goal:
+                    self._tall(hwnd, goal)
+                    time.sleep(PAINT_S)
+                    then = time.monotonic()
+                    continue
+                if round(self.visible) == goal:
+                    if page.bottom - page.top > goal:
+                        self._tall(hwnd, goal)
+                    self._cut(hwnd, corner)
                     self.growing = False
                     return
-                change = (GROW if goal > exact else SHRINK) * scale * (now - then)
-                exact = min(goal, exact + change) if goal > exact else max(goal, exact - change)
-                extra = (outer.bottom - outer.top) - shown
-                flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
-                _u.SetWindowPos(hwnd, None, 0, 0, outer.right - outer.left, round(exact) + extra, flags)
-                self._cut(hwnd, round(CORNER * scale))
+                change = (GROW if goal > self.visible else SHRINK) * scale * min(now - then, 0.05)
+                up = goal > self.visible
+                self._cut(hwnd, corner, min(goal, self.visible + change) if up else max(goal, self.visible - change))
             then = now
+
+    def _tall(self, hwnd, height: int) -> None:
+        outer, page = _rect(hwnd), _page(hwnd)
+        extra = (outer.bottom - outer.top) - (page.bottom - page.top)
+        flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        _u.SetWindowPos(hwnd, None, 0, 0, outer.right - outer.left, height + extra, flags)
 
     def _hide_frame(self, hwnd) -> None:
         """Windows draws a border and a shadow for the whole window, also where it is cut away."""
         for attribute, value in ((2, 1), (33, 1), (34, 0xFFFFFFFE)):  # frame drawing off; Windows 11: corners, border
             _d.DwmSetWindowAttribute(w.HWND(hwnd), attribute, ctypes.byref(w.DWORD(value)), 4)
 
-    def _cut(self, hwnd, corner: int) -> None:
+    def _cut(self, hwnd, corner: int, height: float | None = None) -> None:
+        """Show only the page, or only this much of its height."""
         outer, page = _rect(hwnd), _page(hwnd)
+        self.visible = page.bottom - page.top if height is None else height
         left, top = page.left - outer.left, page.top - outer.top
-        right, bottom = page.right - outer.left, page.bottom - outer.top
-        _u.SetWindowRgn(hwnd, _g.CreateRoundRectRgn(left, top, right + 1, bottom + 1, corner, corner), True)
+        right, bottom = page.right - outer.left, top + round(self.visible)
+        _u.SetWindowRgn(hwnd, _g.CreateRoundRectRgn(left, top, right + 1, bottom + 1, corner, corner), height is None)
 
     def drag(self) -> None:
         """Move the widget with the pointer until the mouse button is let go."""
